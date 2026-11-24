@@ -69,9 +69,10 @@ let selectedAdminOrderId=null;
 let checkoutSubmitting=false;
 let adminTriggerClicks=0;
 let adminTriggerTimeout;
+let saleSettingsConfirmed = false;
 let activeSale = {
   id: 'active',
-  is_active: true,
+  is_active: false,
   campaign_title: '11.11 BIG SALE',
   discount_percentage: 16.67,
   target_type: 'all',
@@ -260,7 +261,17 @@ async function fetchSaleSettings(){
   try {
     const client = await getSupabase();
     const { data, error } = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
+    if(!error && !data){
+      // No sale row in the database means there is no running sale
+      activeSale = { ...activeSale, is_active: false };
+      saleSettingsConfirmed = true;
+      try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(activeSale)); } catch(e){}
+      refreshViewOnBackgroundSync();
+      checkAndShowSalePopup();
+      return;
+    }
     if(!error && data){
+      saleSettingsConfirmed = true;
       activeSale = {
         ...activeSale,
         ...data,
@@ -636,9 +647,30 @@ function markSalePopupDismissed(){
   } catch(e) {}
 }
 
+function isSaleLive(){
+  if(!saleSettingsConfirmed) return false;
+  if(!activeSale || activeSale.is_active !== true) return false;
+  const now = new Date();
+  if(activeSale.start_date && new Date(activeSale.start_date) > now) return false;
+  if(activeSale.end_date && new Date(activeSale.end_date) < now) return false;
+  return true;
+}
+
+function closeSalePopupNow(){
+  if(salePopupTimer){
+    clearTimeout(salePopupTimer);
+    salePopupTimer = null;
+  }
+  const modal = document.getElementById('sale-popup-modal');
+  if(modal){
+    modal.remove();
+    if(!document.querySelector('.overlay.open')) document.body.classList.remove('lock-scroll');
+  }
+}
+
 function renderAndOpenSalePopup(){
   if(routePath() !== '/') return;
-  if(activeSale && activeSale.is_active === false) return;
+  if(!isSaleLive()) return;
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
@@ -721,10 +753,11 @@ function checkAndShowSalePopup(){
     }
     return;
   }
-  if(activeSale && activeSale.is_active === false) return;
-  const now = new Date();
-  if(activeSale?.start_date && new Date(activeSale.start_date) > now) return;
-  if(activeSale?.end_date && new Date(activeSale.end_date) < now) return;
+  if(!isSaleLive()){
+    // Sale is off, expired, or not yet confirmed by the database: never show the popup
+    closeSalePopupNow();
+    return;
+  }
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
@@ -1693,7 +1726,29 @@ function setupAdminSaleControls(client){
     }).join('');
   };
 
-  toggle.addEventListener('change', updatePreview);
+  toggle.addEventListener('change', async () => {
+    updatePreview();
+    // Persist the ON/OFF switch immediately so the storefront popup and prices follow it
+    const nextActive = toggle.checked;
+    toggle.disabled = true;
+    try {
+      const { error } = await client.from('sale_settings').update({ is_active: nextActive, updated_at: new Date().toISOString() }).eq('id', 'active');
+      if(error) throw new Error(error.message);
+      activeSale = { ...activeSale, is_active: nextActive };
+      saleSettingsConfirmed = true;
+      try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(activeSale)); } catch(e){}
+      if(!nextActive) closeSalePopupNow();
+      renderBag();
+      showToast(nextActive ? 'Sale is ON. Popup and sale prices are live.' : 'Sale is OFF. Popup and sale prices removed.');
+    } catch(err) {
+      console.error('Unable to update sale status.', err);
+      toggle.checked = !nextActive;
+      updatePreview();
+      showToast(err.message || 'Unable to update sale status.');
+    } finally {
+      toggle.disabled = false;
+    }
+  });
   discountInput.addEventListener('input', updatePreview);
   scopeRadios.forEach(r => r.addEventListener('change', updatePreview));
   categorySelect.addEventListener('change', updatePreview);
@@ -1736,7 +1791,9 @@ function setupAdminSaleControls(client){
       if(error) throw new Error(error.message);
 
       activeSale = payload;
+      saleSettingsConfirmed = true;
       try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(payload)); } catch(e){}
+      if(!isChecked) closeSalePopupNow();
       renderBag();
       showToast(isChecked ? 'Sale settings saved. Prices updated successfully sitewide.' : 'Sale settings saved. Sale is OFF.');
       updatePreview();
