@@ -875,6 +875,8 @@ function isSalePopupDismissed(){
     if(dismissedSig && dismissedSig !== getPopupDismissVersion()) return false;
     const past = Number(dismissedAt);
     if(isNaN(past)) return false;
+    const saleUpdatedMs = activeSale?.updated_at ? new Date(activeSale.updated_at).getTime() : 0;
+    if(Number.isFinite(saleUpdatedMs) && saleUpdatedMs > past) return false;
     return (Date.now() - past) < (10 * 60 * 1000);
   } catch(e) {
     return false;
@@ -1535,22 +1537,59 @@ function setupCheckout(){
     if(checkoutSubmitting)return;
     checkoutSubmitting=true;submit.disabled=true;submit.textContent='PLACING YOUR ORDER…';
     try{
-      const client=await getSupabase();
       const values=Object.fromEntries(new FormData(form).entries());
-      const {data,error}=await client.rpc('create_order',{
-        p_customer_name:String(values.customer_name).trim(),
-        p_email:String(values.email).trim(),
-        p_phone:phone,
-        p_address:String(values.address).trim(),
-        p_city:String(values.city).trim(),
-        p_state:String(values.state).trim(),
-        p_postal_code:String(values.postal_code).trim(),
-        p_country:String(values.country).trim(),
-        p_notes:String(values.notes||'').trim(),
-        p_payment_method:'Cash on Delivery',
-        p_items:items.map(item=>({product_id:item.id,quantity:item.quantity}))
-      });
-      if(error)throw new Error(error.message);
+      let orderData = null;
+
+      // 1. First attempt direct Supabase RPC create_order
+      try{
+        const client=await getSupabase();
+        const {data,error}=await client.rpc('create_order',{
+          p_customer_name:String(values.customer_name).trim(),
+          p_email:String(values.email).trim(),
+          p_phone:phone,
+          p_address:String(values.address).trim(),
+          p_city:String(values.city).trim(),
+          p_state:String(values.state).trim(),
+          p_postal_code:String(values.postal_code).trim(),
+          p_country:String(values.country).trim(),
+          p_notes:String(values.notes||'').trim(),
+          p_payment_method:'Cash on Delivery',
+          p_items:items.map(item=>({product_id:item.id,quantity:item.quantity}))
+        });
+        if(!error && data?.order_number && Number.isFinite(Number(data.total_amount))){
+          orderData = data;
+        }
+      }catch(rpcErr){
+        console.warn('RPC create_order attempt notice:', rpcErr?.message || rpcErr);
+      }
+
+      // 2. Fallback to resilient serverless /api/create-order endpoint
+      // This guarantees checkout succeeds even if the database RPC has a legacy catalog schema
+      if(!orderData){
+        const apiResponse = await fetch('/api/create-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customer_name: String(values.customer_name).trim(),
+            email: String(values.email).trim(),
+            phone: phone,
+            address: String(values.address).trim(),
+            city: String(values.city).trim(),
+            state: String(values.state).trim(),
+            postal_code: String(values.postal_code).trim(),
+            country: String(values.country).trim(),
+            notes: String(values.notes||'').trim(),
+            items: items.map(item=>({product_id:item.id,quantity:item.quantity}))
+          })
+        });
+        const apiResult = await apiResponse.json().catch(() => ({}));
+        if(!apiResponse.ok || !apiResult?.order_number || !Number.isFinite(Number(apiResult.total_amount))){
+          throw new Error(apiResult.error || 'We could not place your order. Please try again.');
+        }
+        orderData = apiResult;
+      }
+
+      const data = orderData;
       if(!data?.order_number||!Number.isFinite(Number(data.total_amount)))throw new Error('The order was saved, but its confirmation details were incomplete. Please contact WJ NOIR before placing another order.');
       if(data?.order_id){
         try{
@@ -1811,6 +1850,7 @@ function renderAdminSaleSectionMarkup(){
                 <input type="file" id="admin-sale-banner-file" accept="image/*" style="display:none"/>
                 <button type="button" id="admin-banner-upload-trigger" class="button admin-banner-btn">📁 UPLOAD NEW IMAGE</button>
                 <button type="button" id="admin-banner-save-now" class="button admin-banner-btn admin-banner-btn-gold">💾 SAVE POPUP IMAGE</button>
+                <button type="button" id="admin-banner-preview-trigger" class="button admin-banner-btn admin-banner-btn-secondary">👁️ PREVIEW POPUP</button>
                 <button type="button" id="admin-banner-reset-trigger" class="button admin-banner-btn admin-banner-btn-secondary">RESET TO 11.11 POSTER</button>
               </div>
               <span id="admin-banner-filename" style="font-size:11px;color:#1e4b37;display:${pendingBannerDraft ? 'block' : 'none'};margin-top:4px;font-weight:600">${pendingBannerDraft ? 'New popup image ready — click SAVE POPUP IMAGE to publish.' : ''}</span>
@@ -2146,6 +2186,37 @@ function setupAdminSaleControls(client){
         ? 'Popup image published live! Visit homepage to see it.'
         : 'Popup settings saved (popup is hidden).')
     );
+  });
+
+  const previewTrigger = document.getElementById('admin-banner-preview-trigger');
+  previewTrigger?.addEventListener('click', () => {
+    const existing = document.getElementById('sale-popup-modal');
+    if (existing) existing.remove();
+    const bannerSrc = resolveBannerImageUrl(stagedBanner || activeSale?.banner_image);
+    const campaignTitle = document.getElementById('admin-sale-title')?.value.trim() || activeSale?.campaign_title || 'LIMITED TIME OFFER';
+    const modal = document.createElement('div');
+    modal.id = 'sale-popup-modal';
+    modal.className = 'sale-popup-overlay is-open';
+    modal.innerHTML = `
+      <div class="sale-popup-backdrop" data-close-sale-popup aria-label="Dismiss sale popup"></div>
+      <div class="sale-popup-container" role="dialog" aria-modal="true" aria-label="${escapeHtml(campaignTitle)}">
+        <button type="button" class="sale-popup-close" data-close-sale-popup aria-label="Close sale announcement">×</button>
+        <a href="/shop" class="sale-popup-image-wrap" data-close-sale-popup aria-label="Shop ${escapeHtml(campaignTitle)}">
+          <img src="${escapeHtml(bannerSrc)}" data-fallback="${DEFAULT_SALE_BANNER}" alt="${escapeHtml(campaignTitle)}" loading="eager" decoding="async"/>
+        </a>
+        <div class="sale-popup-footer">
+          <span class="sale-popup-kicker">${escapeHtml(campaignTitle)}</span>
+          <a href="/shop" class="sale-popup-btn" data-close-sale-popup>
+            <span>SHOP THE COLLECTION</span>
+            <span class="popup-btn-arrow" aria-hidden="true">↗</span>
+          </a>
+          <button type="button" class="sale-popup-no-thanks" data-close-sale-popup>Close preview</button>
+        </div>
+      </div>
+    `;
+    modal.querySelectorAll('[data-close-sale-popup]').forEach(b => b.addEventListener('click', () => modal.remove()));
+    document.body.appendChild(modal);
+    showToast('Displaying live popup preview.');
   });
 
   const saveAllSaleChanges = (triggerBtn) => {

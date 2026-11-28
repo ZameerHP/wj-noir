@@ -82,6 +82,9 @@ begin
     union all
     select 'levoria', 'Lévoria', 'assets/wj-noir-levoria.png', 'FOR HER', 2499::numeric
     where not exists (select 1 from public.products where id = 'levoria')
+    union all
+    select 'storm', 'STORM', 'assets/dark-collection.webp', 'FOR HIM', 2499::numeric
+    where not exists (select 1 from public.products where id = 'storm')
   ),
   priced_catalog as (
     select
@@ -138,6 +141,9 @@ begin
     union all
     select 'levoria', 'Lévoria', 'assets/wj-noir-levoria.png', 'FOR HER', 2499::numeric
     where not exists (select 1 from public.products where id = 'levoria')
+    union all
+    select 'storm', 'STORM', 'assets/dark-collection.webp', 'FOR HIM', 2499::numeric
+    where not exists (select 1 from public.products where id = 'storm')
   ),
   priced_catalog as (
     select

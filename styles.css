@@ -1429,7 +1429,8 @@ body.home-route .site-header .bag-count{background:#fff;color:#171714}
   position:relative;
   width:100%;
   flex:1 1 auto;
-  min-height:180px;
+  min-height:220px;
+  aspect-ratio:4/5;
   max-height:calc(88vh - 126px);
   overflow:hidden;
   border-radius:19px 19px 0 0;
