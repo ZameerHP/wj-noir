@@ -28,7 +28,7 @@ function resolveBannerImageUrl(src){
   const trimmed = src.trim();
   if(!trimmed || trimmed === 'null' || trimmed === 'undefined') return DEFAULT_SALE_BANNER;
   const resolved = resolveAssetUrl(trimmed);
-  if(resolved.startsWith('data:image/') || resolved.startsWith('http://') || resolved.startsWith('https://') || resolved.startsWith('/')){
+  if(resolved.startsWith('data:') || resolved.startsWith('http://') || resolved.startsWith('https://') || resolved.startsWith('/')){
     return resolved;
   }
   return DEFAULT_SALE_BANNER;
@@ -80,6 +80,7 @@ let saleCountdownInterval=null;
 let salePopupTimer=null;
 let catalogRealtimeChannel=null;
 let saleSettingsFetchPromise=null;
+let lastSaleFetchAt=0;
 let pendingBannerDraft=null;
 let adminDraftDirty={ sales:false, products:false };
 
@@ -276,17 +277,35 @@ function isProductInSaleScope(p, sale = activeSale){
   return false;
 }
 
+function isSaleWithinSchedule(sale = activeSale){
+  if(!sale) return false;
+  const now = Date.now();
+  const startMs = sale.start_date ? new Date(sale.start_date).getTime() : NaN;
+  const endMs = sale.end_date ? new Date(sale.end_date).getTime() : NaN;
+  const updatedMs = sale.updated_at ? new Date(sale.updated_at).getTime() : NaN;
+
+  // If an admin saved/activated this campaign after a leftover end_date already expired,
+  // treat the stale schedule as cleared so active discounts/popup are not silently blocked.
+  if(Number.isFinite(endMs) && endMs < now){
+    if(sale.is_active === true && Number.isFinite(updatedMs) && updatedMs > endMs){
+      return true;
+    }
+    return false;
+  }
+
+  if(Number.isFinite(startMs) && startMs > now){
+    return false;
+  }
+  return true;
+}
+
 function getProductPricing(p){
   if(!p) return { isSale:false, originalPrice:0, finalPrice:0, discountPercent:0 };
   const orig = Number(p.price) || 0;
   if(!activeSale || !activeSale.is_active){
     return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
   }
-  const now = new Date();
-  if(activeSale.start_date && new Date(activeSale.start_date) > now){
-    return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
-  }
-  if(activeSale.end_date && new Date(activeSale.end_date) < now){
+  if(!isSaleWithinSchedule(activeSale)){
     return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
   }
 
@@ -329,16 +348,66 @@ function updateOpenPopupBannerIfNeeded(){
   }
   const kicker = modal.querySelector('.sale-popup-kicker');
   if(kicker && activeSale?.campaign_title){
-    kicker.textContent = `LIMITED TIME · ${activeSale.campaign_title}`;
+    kicker.textContent = activeSale.campaign_title;
   }
+}
+
+async function getBackendConfig(){
+  if(!backendConfigPromise){
+    backendConfigPromise=fetch('/api/config',{headers:{Accept:'application/json'},cache:'no-store'}).then(async response=>{
+      if(!response.ok)throw new Error('Online ordering is not configured for this deployment. Set the Supabase environment variables and run the Vercel development server.');
+      return response.json();
+    }).catch(err => {
+      backendConfigPromise = null;
+      throw err;
+    });
+  }
+  const config = await backendConfigPromise;
+  if(!config?.supabaseUrl || !config?.supabaseAnonKey){
+    throw new Error('Supabase is not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY in the deployment environment.');
+  }
+  return config;
+}
+
+async function fetchPublicRest(pathAndQuery, single = false){
+  const config = await getBackendConfig();
+  const headers = {
+    apikey: config.supabaseAnonKey,
+    Authorization: `Bearer ${config.supabaseAnonKey}`,
+    Accept: single ? 'application/vnd.pgrst.object+json' : 'application/json'
+  };
+  const response = await fetch(`${config.supabaseUrl}/rest/v1/${pathAndQuery}`, {
+    headers,
+    cache: 'no-store'
+  });
+  if(single && response.status === 406){
+    return { data: null, error: null };
+  }
+  if(!response.ok){
+    const text = await response.text().catch(() => '');
+    return { data: null, error: new Error(text || `HTTP ${response.status}`) };
+  }
+  const data = await response.json();
+  return { data, error: null };
 }
 
 async function fetchSaleSettings(){
   const run = (async () => {
     try {
-      const client = await getSupabase();
-      const { data, error } = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
+      let data = null;
+      let error = null;
+      try {
+        const restRes = await fetchPublicRest('sale_settings?id=eq.active&select=*', true);
+        data = Array.isArray(restRes.data) ? (restRes.data[0] || null) : restRes.data;
+        error = restRes.error;
+      } catch(restErr) {
+        const client = await getSupabase();
+        const sbRes = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
+        data = sbRes.data;
+        error = sbRes.error;
+      }
       if(!error && !data){
+        lastSaleFetchAt = Date.now();
         activeSale = { ...activeSale, is_active: false };
         saleSettingsConfirmed = true;
         safeLocalSet('wj-noir-sale-settings-cache', activeSale);
@@ -347,6 +416,7 @@ async function fetchSaleSettings(){
         return;
       }
       if(!error && data){
+        lastSaleFetchAt = Date.now();
         saleSettingsConfirmed = true;
         activeSale = {
           ...activeSale,
@@ -374,7 +444,7 @@ async function fetchSaleSettings(){
         return;
       }
     } catch(err) {
-      // Falls back to cached activeSale
+      // Falls back to cached activeSale without falsely confirming unconfirmed remote popup state
     }
     if(activeSale){
       refreshViewOnBackgroundSync();
@@ -388,8 +458,18 @@ async function fetchSaleSettings(){
 
 async function fetchProductsFromDatabase(){
   try {
-    const client = await getSupabase();
-    const { data, error } = await client.from('products').select('*').order('created_at', { ascending: true });
+    let data = null;
+    let error = null;
+    try {
+      const restRes = await fetchPublicRest('products?select=*&order=created_at.asc', false);
+      data = restRes.data;
+      error = restRes.error;
+    } catch(restErr) {
+      const client = await getSupabase();
+      const sbRes = await client.from('products').select('*').order('created_at', { ascending: true });
+      data = sbRes.data;
+      error = sbRes.error;
+    }
     if(!error && Array.isArray(data)){
       const deletedIds = loadDeletedProductIds();
       const dbCustom = data
@@ -745,13 +825,15 @@ function compressImageFile(file, maxWidth = 820, maxHeight = 1120, quality = 0.8
         };
 
         let result = renderAtScale(1, quality);
-        const qualities = [0.72, 0.62, 0.52];
+        const qualities = [0.72, 0.60, 0.50];
         for (const q of qualities) {
           if (result.length <= maxChars) break;
           result = renderAtScale(1, q);
         }
-        if (result.length > maxChars) {
-          result = renderAtScale(0.75, 0.55);
+        const fallbackScales = [0.82, 0.68, 0.55];
+        for (const sc of fallbackScales) {
+          if (result.length <= maxChars) break;
+          result = renderAtScale(sc, 0.55);
         }
         resolve(result);
       };
@@ -764,6 +846,10 @@ function compressImageFile(file, maxWidth = 820, maxHeight = 1120, quality = 0.8
 function getBannerSignature(){
   const raw = resolveBannerImageUrl(activeSale?.banner_image);
   return `${raw.length}:${raw.slice(0, 64)}:${raw.slice(-32)}`;
+}
+
+function getPopupDismissVersion(){
+  return `${activeSale?.updated_at || ''}|${getBannerSignature()}`;
 }
 
 function isSalePopupDismissed(){
@@ -785,8 +871,8 @@ function isSalePopupDismissed(){
     const dismissedAt = sessionStorage.getItem('wj-noir-sale-popup-dismissed-at');
     const dismissedSig = sessionStorage.getItem('wj-noir-sale-popup-dismissed-sig');
     if(!dismissedAt) return false;
-    // If admin saved a new popup image, do not suppress the new image
-    if(dismissedSig && dismissedSig !== getBannerSignature()) return false;
+    // If admin published any update or a new popup image, show immediately without suppressing
+    if(dismissedSig && dismissedSig !== getPopupDismissVersion()) return false;
     const past = Number(dismissedAt);
     if(isNaN(past)) return false;
     return (Date.now() - past) < (10 * 60 * 1000);
@@ -798,16 +884,16 @@ function isSalePopupDismissed(){
 function markSalePopupDismissed(){
   try {
     sessionStorage.setItem('wj-noir-sale-popup-dismissed-at', String(Date.now()));
-    sessionStorage.setItem('wj-noir-sale-popup-dismissed-sig', getBannerSignature());
+    sessionStorage.setItem('wj-noir-sale-popup-dismissed-sig', getPopupDismissVersion());
   } catch(e) {}
 }
 
 function isSaleLive(){
   if(!saleSettingsConfirmed) return false;
   if(!isPopupEnabled()) return false;
-  const now = new Date();
-  if(activeSale?.start_date && new Date(activeSale.start_date) > now) return false;
-  if(activeSale?.end_date && new Date(activeSale.end_date) < now) return false;
+  // When global sale discounts are OFF and admin explicitly enabled the popup for a banner/launch announcement,
+  // do not suppress the popup due to an unrelated discount schedule.
+  if(activeSale?.is_active === true && !isSaleWithinSchedule(activeSale)) return false;
   return true;
 }
 
@@ -931,11 +1017,11 @@ function checkAndShowSalePopup(){
 
   if(salePopupTimer) return;
 
-  // Open ~4.5s after landing on homepage
+  // Open ~1.8s after landing/confirming on homepage
   salePopupTimer = setTimeout(() => {
     salePopupTimer = null;
     renderAndOpenSalePopup();
-  }, 4500);
+  }, 1800);
 }
 let revealObserver = null;
 let revealScrollHandler = null;
@@ -1262,6 +1348,9 @@ function route(options = {}){
   if(path==='/admin')setupAdmin();
   closeAll();
   checkAndShowSalePopup();
+  if(path !== '/admin' && lastSaleFetchAt > 0 && (Date.now() - lastSaleFetchAt) > 4000){
+    fetchSaleSettings();
+  }
 }
 function closeAll(){
   document.querySelectorAll('.overlay').forEach(el=>{el.classList.remove('open');el.setAttribute('aria-hidden','true');});
@@ -1391,15 +1480,13 @@ function confirmationPage(){
 async function getSupabase(){
   if(!supabaseClientPromise){
     supabaseClientPromise=(async()=>{
-      if(!backendConfigPromise)backendConfigPromise=fetch('/api/config',{headers:{Accept:'application/json'},cache:'no-store'}).then(async response=>{
-        if(!response.ok)throw new Error('Online ordering is not configured for this deployment. Set the Supabase environment variables and run the Vercel development server.');
-        return response.json();
-      });
-      const config=await backendConfigPromise;
-      if(!config.supabaseUrl||!config.supabaseAnonKey)throw new Error('Supabase is not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY in the deployment environment.');
+      const config=await getBackendConfig();
       const {createClient}=await import('https://esm.sh/@supabase/supabase-js@2');
       return createClient(config.supabaseUrl,config.supabaseAnonKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
-    })();
+    })().catch(err => {
+      supabaseClientPromise = null;
+      throw err;
+    });
   }
   return supabaseClientPromise;
 }
@@ -1698,10 +1785,14 @@ function renderAdminSaleSectionMarkup(){
           </div>
         </div>
         <div class="admin-sale-field">
-          <label for="admin-sale-start">Start Date &amp; Time (Optional)</label>
+          <div class="admin-date-header-row">
+            <label for="admin-sale-start">Start Date &amp; Time (Optional)</label>
+            <button type="button" id="admin-clear-dates" class="admin-clear-dates-btn" title="Clear start &amp; end dates so sale runs until turned OFF">✕ CLEAR DATES</button>
+          </div>
           <input type="datetime-local" id="admin-sale-start" value="${formatForDateTimeLocal(s.start_date)}"/>
           <label for="admin-sale-end" style="margin-top:10px">End Date &amp; Time (Optional)</label>
           <input type="datetime-local" id="admin-sale-end" value="${formatForDateTimeLocal(s.end_date)}"/>
+          <div id="admin-schedule-status" class="admin-schedule-status"></div>
         </div>
         <div class="admin-sale-field admin-sale-field--full">
           <label>Homepage Entry Popup Image</label>
@@ -1715,7 +1806,7 @@ function renderAdminSaleSectionMarkup(){
                   <span>Show Popup on Homepage Entry</span>
                 </label>
               </div>
-              <p style="font-size:12px;color:#78766e;margin:0 0 6px">Shown inside the entry modal ~4.5 seconds after a visitor lands on the homepage. Upload any poster or new perfume banner and save immediately.</p>
+              <p style="font-size:12px;color:#78766e;margin:0 0 6px">Shown inside the entry modal ~1.8 seconds after a visitor lands on the homepage. Uploading a new graphic saves and publishes it live automatically.</p>
               <div class="admin-banner-actions">
                 <input type="file" id="admin-sale-banner-file" accept="image/*" style="display:none"/>
                 <button type="button" id="admin-banner-upload-trigger" class="button admin-banner-btn">📁 UPLOAD NEW IMAGE</button>
@@ -1732,10 +1823,11 @@ function renderAdminSaleSectionMarkup(){
         <div class="admin-separate-prices-header">
           <div>
             <h3>Individual Product Discounts (PKR or %)</h3>
-            <p>Discount any 1 product alone using <strong>Only This</strong> / the checkbox on any card, or set a custom Discount % or PKR sale price per perfume.</p>
+            <p>Discount any 1 product alone using <strong>Only This</strong> / the checkbox on any card, set its % or PKR price, then click <strong>Save Discounts Now</strong>.</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button type="button" id="admin-autocalc-prices" class="button outline-btn" style="padding:6px 14px;font-size:11px;cursor:pointer">⚡ Apply Bulk % to Included</button>
+            <button type="button" id="admin-save-sale-inline" class="button admin-banner-btn admin-banner-btn-gold" style="padding:6px 14px;min-height:34px;font-size:10px">💾 SAVE DISCOUNTS NOW</button>
           </div>
         </div>
         <div class="admin-separate-prices-grid">
@@ -1811,10 +1903,17 @@ function setupAdminSaleControls(client){
   const customPctInputs = document.querySelectorAll('.admin-custom-pct-input');
   const onlyThisBtns = document.querySelectorAll('[data-only-product-sale]');
   const autoCalcBtn = document.getElementById('admin-autocalc-prices');
+  const saveInlineBtn = document.getElementById('admin-save-sale-inline');
   const previewTbody = document.getElementById('admin-sale-preview-tbody');
   const saveBtn = document.getElementById('admin-save-sale');
 
+  const startInput = document.getElementById('admin-sale-start');
+  const endInput = document.getElementById('admin-sale-end');
+  const clearDatesBtn = document.getElementById('admin-clear-dates');
+  const scheduleStatusEl = document.getElementById('admin-schedule-status');
+
   let stagedBanner = pendingBannerDraft || resolveBannerImageUrl(activeSale?.banner_image);
+  let datesManuallyEdited = false;
   const popupEnabledToggle = document.getElementById('admin-popup-enabled-toggle');
   const fileInput = document.getElementById('admin-sale-banner-file');
   const uploadTrigger = document.getElementById('admin-banner-upload-trigger');
@@ -1824,6 +1923,30 @@ function setupAdminSaleControls(client){
   const bannerFilename = document.getElementById('admin-banner-filename');
 
   const markSalesDirty = () => { adminDraftDirty.sales = true; };
+
+  const clearExpiredDatesIfStale = (forceClearPast = false) => {
+    const endVal = endInput?.value;
+    if(!endVal) return false;
+    const endMs = new Date(endVal).getTime();
+    if(Number.isFinite(endMs) && endMs < Date.now() && (!datesManuallyEdited || forceClearPast)){
+      if(startInput) startInput.value = '';
+      if(endInput) endInput.value = '';
+      datesManuallyEdited = false;
+      return true;
+    }
+    return false;
+  };
+
+  startInput?.addEventListener('input', () => { datesManuallyEdited = true; markSalesDirty(); updatePreview(); });
+  endInput?.addEventListener('input', () => { datesManuallyEdited = true; markSalesDirty(); updatePreview(); });
+  clearDatesBtn?.addEventListener('click', () => {
+    if(startInput) startInput.value = '';
+    if(endInput) endInput.value = '';
+    datesManuallyEdited = false;
+    markSalesDirty();
+    updatePreview();
+    showToast('Schedule dates cleared — click Save to keep offer active indefinitely.');
+  });
 
   const getSelectedScope = () => {
     let selectedScope = 'all';
@@ -1857,7 +1980,7 @@ function setupAdminSaleControls(client){
     uploadTrigger.disabled = true;
     uploadTrigger.textContent = 'OPTIMIZING...';
     try {
-      const dataUrl = await compressImageFile(file, 820, 1120, 0.80, 190000, '#0B0B0B');
+      const dataUrl = await compressImageFile(file, 820, 1120, 0.80, 140000, '#0B0B0B');
       stagedBanner = dataUrl;
       pendingBannerDraft = dataUrl;
       markSalesDirty();
@@ -1867,10 +1990,15 @@ function setupAdminSaleControls(client){
         bannerPreview.src = dataUrl;
       }
       if (bannerFilename) {
-        bannerFilename.textContent = `Ready: ${file.name} (auto-optimized). Click SAVE POPUP IMAGE to publish.`;
+        bannerFilename.textContent = `Publishing ${file.name} live...`;
         bannerFilename.style.display = 'block';
       }
-      showToast('New popup image loaded! Click SAVE POPUP IMAGE to publish.');
+      clearExpiredDatesIfStale(true);
+      await persistSaleSettings(
+        uploadTrigger,
+        'PUBLISHING...',
+        () => `New popup image "${file.name}" published live! Visit homepage to view it.`
+      );
     } catch (err) {
       console.error('Failed to process uploaded image file.', err);
       showToast(err?.message || 'Could not process this image. Please choose a JPG, PNG, or WebP file.');
@@ -1880,19 +2008,21 @@ function setupAdminSaleControls(client){
     }
   });
 
-  resetTrigger?.addEventListener('click', () => {
+  resetTrigger?.addEventListener('click', async () => {
     stagedBanner = DEFAULT_SALE_BANNER;
     pendingBannerDraft = DEFAULT_SALE_BANNER;
     markSalesDirty();
+    if (popupEnabledToggle) popupEnabledToggle.checked = true;
     if (bannerPreview) {
       delete bannerPreview.dataset.fallbackApplied;
       bannerPreview.src = stagedBanner;
     }
-    if (bannerFilename) {
-      bannerFilename.textContent = 'Reset to original 11.11 poster. Click SAVE POPUP IMAGE to publish.';
-      bannerFilename.style.display = 'block';
-    }
-    showToast('Reset to 11.11 poster. Click SAVE POPUP IMAGE to publish.');
+    clearExpiredDatesIfStale(true);
+    await persistSaleSettings(
+      resetTrigger,
+      'RESETTING...',
+      () => 'Reset to original 11.11 poster and published live.'
+    );
   });
 
   const buildCustomPricesPayload = (isChecked, scope, includedSet) => {
@@ -1931,14 +2061,19 @@ function setupAdminSaleControls(client){
     }
     try {
       const isChecked = toggle.checked;
+      const popupChecked = popupEnabledToggle ? popupEnabledToggle.checked : isChecked;
+      let clearedOldDates = false;
+      if(isChecked || popupChecked){
+        clearedOldDates = clearExpiredDatesIfStale(false);
+      }
       const title = document.getElementById('admin-sale-title').value.trim() || '11.11 BIG SALE';
       const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
       const selectedScope = getSelectedScope();
       const selectedCategory = categorySelect.value;
       const selectedCustomIds = [...customChecks].filter(c => c.checked).map(c => c.value);
       const includedSet = getIncludedSet();
-      const startVal = document.getElementById('admin-sale-start').value;
-      const endVal = document.getElementById('admin-sale-end').value;
+      const startVal = startInput?.value || '';
+      const endVal = endInput?.value || '';
       const custom_prices = buildCustomPricesPayload(isChecked, selectedScope, includedSet);
 
       const payload = {
@@ -1961,6 +2096,8 @@ function setupAdminSaleControls(client){
 
       activeSale = payload;
       saleSettingsConfirmed = true;
+      lastSaleFetchAt = Date.now();
+      datesManuallyEdited = false;
       pendingBannerDraft = null;
       adminDraftDirty.sales = false;
       safeLocalSet('wj-noir-sale-settings-cache', payload);
@@ -1970,7 +2107,10 @@ function setupAdminSaleControls(client){
         sessionStorage.removeItem('wj-noir-sale-popup-dismissed-sig');
       } catch(e){}
       if(bannerFilename && stagedBanner === payload.banner_image){
-        bannerFilename.textContent = 'Published live on homepage!';
+        bannerFilename.textContent = custom_prices.__popup_enabled
+          ? '✓ Published live on homepage!'
+          : 'Saved (popup currently hidden).';
+        bannerFilename.style.display = 'block';
       }
       const saleBadge = document.querySelector('.admin-nav-badge-sale');
       if(saleBadge){
@@ -1981,11 +2121,14 @@ function setupAdminSaleControls(client){
       renderBag();
       rebuildFragrancesCatalog();
       updateOpenPopupBannerIfNeeded();
-      showToast(successMsgBuilder(isChecked));
+      const baseMsg = successMsgBuilder(isChecked);
+      showToast(clearedOldDates ? `${baseMsg} (Cleared expired past end date automatically.)` : baseMsg);
       updatePreview();
+      return true;
     } catch(err) {
       console.error('Unable to save sale settings.', err);
       showToast(err.message || 'Unable to save sale settings.');
+      return false;
     } finally {
       if(btn){
         btn.disabled = false;
@@ -1995,6 +2138,7 @@ function setupAdminSaleControls(client){
   };
 
   savePopupNowBtn?.addEventListener('click', () => {
+    clearExpiredDatesIfStale(true);
     persistSaleSettings(
       savePopupNowBtn,
       'PUBLISHING...',
@@ -2004,15 +2148,18 @@ function setupAdminSaleControls(client){
     );
   });
 
-  saveBtn?.addEventListener('click', () => {
+  const saveAllSaleChanges = (triggerBtn) => {
     persistSaleSettings(
-      saveBtn,
+      triggerBtn,
       'SAVING...',
       (isChecked) => (isChecked
         ? 'Sale settings saved. Prices & popup updated live across website!'
         : 'Saved! Discounts are OFF across products.')
     );
-  });
+  };
+
+  saveBtn?.addEventListener('click', () => saveAllSaleChanges(saveBtn));
+  saveInlineBtn?.addEventListener('click', () => saveAllSaleChanges(saveInlineBtn));
 
   autoCalcBtn?.addEventListener('click', () => {
     markSalesDirty();
@@ -2135,6 +2282,31 @@ function setupAdminSaleControls(client){
     categoryWrap.style.display = selectedScope === 'category' ? 'block' : 'none';
     customWrap.style.display = selectedScope === 'custom' ? 'flex' : 'none';
 
+    const nowMs = Date.now();
+    const startMs = startInput?.value ? new Date(startInput.value).getTime() : NaN;
+    const endMs = endInput?.value ? new Date(endInput.value).getTime() : NaN;
+    const endExpired = Number.isFinite(endMs) && endMs < nowMs;
+    const startPending = !endExpired && Number.isFinite(startMs) && startMs > nowMs;
+
+    if(scheduleStatusEl){
+      if(endExpired){
+        scheduleStatusEl.className = 'admin-schedule-status is-expired';
+        scheduleStatusEl.textContent = `⚠️ EXPIRED END DATE (${new Date(endMs).toLocaleString()}) — click CLEAR DATES or pick a future date so offers & popup show!`;
+      } else if(startPending){
+        scheduleStatusEl.className = 'admin-schedule-status is-pending';
+        scheduleStatusEl.textContent = `⏳ Scheduled for future start: ${new Date(startMs).toLocaleString()}`;
+      } else if(Number.isFinite(endMs)){
+        scheduleStatusEl.className = 'admin-schedule-status is-live';
+        scheduleStatusEl.textContent = `✓ Schedule Active until ${new Date(endMs).toLocaleString()}`;
+      } else {
+        scheduleStatusEl.className = 'admin-schedule-status is-live';
+        scheduleStatusEl.textContent = '✓ No end date limit — live whenever switched ON';
+      }
+    }
+    if(clearDatesBtn){
+      clearDatesBtn.style.display = (startInput?.value || endInput?.value) ? 'inline-flex' : 'none';
+    }
+
     const includedSet = getIncludedSet();
 
     fragrances.forEach(p => {
@@ -2144,13 +2316,19 @@ function setupAdminSaleControls(client){
       const savingsEl = document.getElementById(`admin-price-savings-${p.id}`);
       const inScope = includedSet.has(p.id);
       if(cardChk) cardChk.checked = inScope;
-      if(cardEl) cardEl.classList.toggle('is-excluded', !inScope || !isChecked);
+      if(cardEl) cardEl.classList.toggle('is-excluded', !inScope || !isChecked || endExpired || startPending);
 
       if(savingsEl){
         const entered = Number(priceEl?.value || p.price);
         if(!isChecked){
           savingsEl.textContent = 'Sale toggle OFF · Regular Price';
           savingsEl.style.color = '#8c897f';
+        } else if(endExpired){
+          savingsEl.textContent = '⚠️ Blocked by expired End Date';
+          savingsEl.style.color = '#b91c1c';
+        } else if(startPending){
+          savingsEl.textContent = '⏳ Waiting for Start Date';
+          savingsEl.style.color = '#a16207';
         } else if(!inScope){
           savingsEl.textContent = 'Not selected · Regular Price';
           savingsEl.style.color = '#8c897f';
@@ -2178,6 +2356,10 @@ function setupAdminSaleControls(client){
 
       if(!isChecked){
         statusText = '<span class="sale-preview-inactive">Standard (Sale OFF)</span>';
+      } else if(endExpired){
+        statusText = '<span class="sale-preview-expired">Blocked (End Date Expired)</span>';
+      } else if(startPending){
+        statusText = '<span class="sale-preview-inactive">Scheduled (Starts Later)</span>';
       } else if(!applies){
         statusText = '<span class="sale-preview-inactive">Regular Price (Excluded)</span>';
       } else if(entered > 0 && entered < p.price){
@@ -2209,46 +2391,55 @@ function setupAdminSaleControls(client){
     markSalesDirty();
     const nextActive = toggle.checked;
     if(popupEnabledToggle) popupEnabledToggle.checked = nextActive;
+    if(nextActive) clearExpiredDatesIfStale(true);
     updatePreview();
-    toggle.disabled = true;
-    try {
-      const nextCustomPrices = {
-        ...(activeSale?.custom_prices && typeof activeSale.custom_prices === 'object' ? activeSale.custom_prices : {}),
-        __popup_enabled: nextActive
-      };
-      const { error } = await client
-        .from('sale_settings')
-        .update({ is_active: nextActive, custom_prices: nextCustomPrices, updated_at: new Date().toISOString() })
-        .eq('id', 'active');
-      if(error) throw new Error(error.message);
-      activeSale = { ...activeSale, is_active: nextActive, custom_prices: nextCustomPrices };
-      saleSettingsConfirmed = true;
-      safeLocalSet('wj-noir-sale-settings-cache', activeSale);
-      const saleBadge = document.querySelector('.admin-nav-badge-sale');
-      if(saleBadge){
-        saleBadge.classList.toggle('is-on', nextActive);
-        saleBadge.classList.toggle('is-off', !nextActive);
-        saleBadge.textContent = nextActive ? 'ON' : 'OFF';
-      }
-      if(!nextActive) closeSalePopupNow();
-      renderBag();
-      rebuildFragrancesCatalog();
-      showToast(nextActive ? 'Sale is ON. Popup and sale prices are live.' : 'Sale is OFF. Popup and sale prices removed.');
-    } catch(err) {
-      console.error('Unable to update sale status.', err);
+    const ok = await persistSaleSettings(
+      null,
+      'SAVING...',
+      (isOn) => (isOn ? 'Sale is ON. Selected discounts & popup are live.' : 'Sale is OFF. Popup and sale prices removed.')
+    );
+    if(!ok){
       toggle.checked = !nextActive;
       if(popupEnabledToggle) popupEnabledToggle.checked = !nextActive;
       updatePreview();
-      showToast(err.message || 'Unable to update sale status.');
-    } finally {
-      toggle.disabled = false;
+    }
+  });
+  popupEnabledToggle?.addEventListener('change', async () => {
+    markSalesDirty();
+    const prevChecked = !popupEnabledToggle.checked;
+    if(popupEnabledToggle.checked) clearExpiredDatesIfStale(true);
+    updatePreview();
+    const ok = await persistSaleSettings(
+      null,
+      'SAVING...',
+      () => (popupEnabledToggle.checked
+        ? 'Popup enabled and published live on homepage!'
+        : 'Popup hidden across homepage.')
+    );
+    if(!ok){
+      popupEnabledToggle.checked = prevChecked;
+      updatePreview();
     }
   });
   discountInput.addEventListener('input', () => { markSalesDirty(); updatePreview(); });
   scopeRadios.forEach(r => r.addEventListener('change', () => { markSalesDirty(); updatePreview(); }));
   categorySelect.addEventListener('change', () => { markSalesDirty(); updatePreview(); });
-  popupEnabledToggle?.addEventListener('change', markSalesDirty);
   updatePreview();
+
+  // Auto-clean stale leftover expired schedule if the active campaign in DB was saved after end_date
+  if(activeSale?.is_active && activeSale?.end_date && activeSale?.updated_at){
+    const endMs = new Date(activeSale.end_date).getTime();
+    const updatedMs = new Date(activeSale.updated_at).getTime();
+    if(Number.isFinite(endMs) && Number.isFinite(updatedMs) && endMs < Date.now() && updatedMs > endMs){
+      clearExpiredDatesIfStale(true);
+      updatePreview();
+      persistSaleSettings(
+        null,
+        'SYNCING...',
+        () => 'Cleaned up expired schedule dates so your live discount & popup work at checkout too!'
+      );
+    }
+  }
 }
 
 async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStockIds, nextCustomProducts, overrides = {}){
@@ -2293,6 +2484,12 @@ async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStock
     safeLocalSet('wj-noir-home-products', overrides.home_product_ids);
   }
 
+  const existingEndMs = existingSale.end_date ? new Date(existingSale.end_date).getTime() : NaN;
+  const shouldClearExpiredSchedule = Boolean(
+    overrides.clear_expired_schedule ||
+    (overrides.is_active === true && Number.isFinite(existingEndMs) && existingEndMs < Date.now())
+  );
+
   const nextPayload = {
     id: 'active',
     is_active: overrides.is_active !== undefined ? Boolean(overrides.is_active) : Boolean(existingSale.is_active),
@@ -2301,8 +2498,8 @@ async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStock
     target_type: overrides.target_type || existingSale.target_type || 'all',
     target_category: (overrides.target_type && overrides.target_type !== 'category') ? null : (existingSale.target_category || null),
     target_product_ids: overrides.target_product_ids || (Array.isArray(existingSale.target_product_ids) ? existingSale.target_product_ids : ['the-office', 'ice-desire', 'levoria']),
-    start_date: existingSale.start_date || null,
-    end_date: existingSale.end_date || null,
+    start_date: shouldClearExpiredSchedule ? null : (existingSale.start_date || null),
+    end_date: shouldClearExpiredSchedule ? null : (existingSale.end_date || null),
     banner_image: existingSale.banner_image || '/assets/wj-noir-11-11-sale-banner.jpg',
     custom_prices: baseCustomPrices,
     updated_at: new Date().toISOString()
@@ -2650,6 +2847,7 @@ function setupAdminProductsControls(client){
       if(launchDiscountPct > 0){
         const discountedPrice = Math.max(1, Math.round(price * (1 - launchDiscountPct / 100)));
         syncOverrides.custom_prices_patch = { [id]: discountedPrice };
+        syncOverrides.clear_expired_schedule = true;
         if(!activeSale?.is_active){
           syncOverrides.is_active = true;
           syncOverrides.target_type = 'custom';
@@ -3217,6 +3415,8 @@ window.addEventListener('storage',e=>{
     }catch(err){}
     rebuildFragrancesCatalog();
     refreshViewOnBackgroundSync();
+    updateOpenPopupBannerIfNeeded();
+    checkAndShowSalePopup();
   }
 });
 window.addEventListener('hashchange',route);window.addEventListener('popstate',route);setupGlobalCommerceActions();rebuildFragrancesCatalog();renderBag();route();fetchSaleSettings();fetchProductsFromDatabase();setupPublicCatalogRealtimeSync();
