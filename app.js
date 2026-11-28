@@ -58,9 +58,10 @@ let selectedAdminOrderId=null;
 let checkoutSubmitting=false;
 let adminTriggerClicks=0;
 let adminTriggerTimeout;
+let saleSettingsConfirmed = false;
 let activeSale = {
   id: 'active',
-  is_active: true,
+  is_active: false,
   campaign_title: '11.11 BIG SALE',
   discount_percentage: 16.67,
   target_type: 'all',
@@ -161,7 +162,7 @@ function getHomeFragrances(){
 function isPopupEnabled(){
   const explicit = activeSale?.custom_prices?.__popup_enabled;
   if (typeof explicit === 'boolean') return explicit;
-  return activeSale ? activeSale.is_active !== false : true;
+  return activeSale?.is_active === true;
 }
 
 function isProductOutOfStock(productId){
@@ -337,7 +338,16 @@ async function fetchSaleSettings(){
     try {
       const client = await getSupabase();
       const { data, error } = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
+      if(!error && !data){
+        activeSale = { ...activeSale, is_active: false };
+        saleSettingsConfirmed = true;
+        safeLocalSet('wj-noir-sale-settings-cache', activeSale);
+        refreshViewOnBackgroundSync();
+        checkAndShowSalePopup();
+        return;
+      }
       if(!error && data){
+        saleSettingsConfirmed = true;
         activeSale = {
           ...activeSale,
           ...data,
@@ -792,9 +802,29 @@ function markSalePopupDismissed(){
   } catch(e) {}
 }
 
+function isSaleLive(){
+  if(!saleSettingsConfirmed) return false;
+  if(!isPopupEnabled()) return false;
+  const now = new Date();
+  if(activeSale?.start_date && new Date(activeSale.start_date) > now) return false;
+  if(activeSale?.end_date && new Date(activeSale.end_date) < now) return false;
+  return true;
+}
+
+function closeSalePopupNow(){
+  if(salePopupTimer){
+    clearTimeout(salePopupTimer);
+    salePopupTimer = null;
+  }
+  const modal = document.getElementById('sale-popup-modal');
+  if(modal){
+    modal.remove();
+    if(!document.querySelector('.overlay.open')) document.body.classList.remove('lock-scroll');
+  }
+}
+
 async function renderAndOpenSalePopup(){
   if(routePath() !== '/') return;
-  // Wait briefly for initial Supabase sale_settings fetch so a new uploaded banner shows instead of default
   if(saleSettingsFetchPromise){
     try {
       await Promise.race([
@@ -804,7 +834,7 @@ async function renderAndOpenSalePopup(){
     } catch(e) {}
   }
   if(routePath() !== '/') return;
-  if(!isPopupEnabled()) return;
+  if(!isSaleLive()) return;
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
@@ -888,10 +918,10 @@ function checkAndShowSalePopup(){
     }
     return;
   }
-  if(!isPopupEnabled()) return;
-  const now = new Date();
-  if(activeSale?.start_date && new Date(activeSale.start_date) > now) return;
-  if(activeSale?.end_date && new Date(activeSale.end_date) < now) return;
+  if(!isSaleLive()){
+    closeSalePopupNow();
+    return;
+  }
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
@@ -1930,9 +1960,11 @@ function setupAdminSaleControls(client){
       if(error) throw new Error(error.message);
 
       activeSale = payload;
+      saleSettingsConfirmed = true;
       pendingBannerDraft = null;
       adminDraftDirty.sales = false;
       safeLocalSet('wj-noir-sale-settings-cache', payload);
+      if(!custom_prices.__popup_enabled) closeSalePopupNow();
       try {
         sessionStorage.removeItem('wj-noir-sale-popup-dismissed-at');
         sessionStorage.removeItem('wj-noir-sale-popup-dismissed-sig');
@@ -2173,7 +2205,45 @@ function setupAdminSaleControls(client){
     }).join('');
   };
 
-  toggle.addEventListener('change', () => { markSalesDirty(); updatePreview(); });
+  toggle.addEventListener('change', async () => {
+    markSalesDirty();
+    const nextActive = toggle.checked;
+    if(popupEnabledToggle) popupEnabledToggle.checked = nextActive;
+    updatePreview();
+    toggle.disabled = true;
+    try {
+      const nextCustomPrices = {
+        ...(activeSale?.custom_prices && typeof activeSale.custom_prices === 'object' ? activeSale.custom_prices : {}),
+        __popup_enabled: nextActive
+      };
+      const { error } = await client
+        .from('sale_settings')
+        .update({ is_active: nextActive, custom_prices: nextCustomPrices, updated_at: new Date().toISOString() })
+        .eq('id', 'active');
+      if(error) throw new Error(error.message);
+      activeSale = { ...activeSale, is_active: nextActive, custom_prices: nextCustomPrices };
+      saleSettingsConfirmed = true;
+      safeLocalSet('wj-noir-sale-settings-cache', activeSale);
+      const saleBadge = document.querySelector('.admin-nav-badge-sale');
+      if(saleBadge){
+        saleBadge.classList.toggle('is-on', nextActive);
+        saleBadge.classList.toggle('is-off', !nextActive);
+        saleBadge.textContent = nextActive ? 'ON' : 'OFF';
+      }
+      if(!nextActive) closeSalePopupNow();
+      renderBag();
+      rebuildFragrancesCatalog();
+      showToast(nextActive ? 'Sale is ON. Popup and sale prices are live.' : 'Sale is OFF. Popup and sale prices removed.');
+    } catch(err) {
+      console.error('Unable to update sale status.', err);
+      toggle.checked = !nextActive;
+      if(popupEnabledToggle) popupEnabledToggle.checked = !nextActive;
+      updatePreview();
+      showToast(err.message || 'Unable to update sale status.');
+    } finally {
+      toggle.disabled = false;
+    }
+  });
   discountInput.addEventListener('input', () => { markSalesDirty(); updatePreview(); });
   scopeRadios.forEach(r => r.addEventListener('change', () => { markSalesDirty(); updatePreview(); }));
   categorySelect.addEventListener('change', () => { markSalesDirty(); updatePreview(); });
@@ -2239,6 +2309,7 @@ async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStock
   };
 
   activeSale = nextPayload;
+  saleSettingsConfirmed = true;
   safeLocalSet('wj-noir-sale-settings-cache', nextPayload);
   rebuildFragrancesCatalog();
 
