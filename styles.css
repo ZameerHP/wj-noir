@@ -2648,3 +2648,45 @@ body.home-route .site-header .bag-count{background:#fff;color:#171714}
   .admin-order-action-buttons{width:100%;flex-direction:column}
   .admin-owner-email-btn{width:100%}
 }
+
+/* Responsive Balanced Storefront Grids for 1, 2, 3, or 4+ Fragrances */
+.products-grid.products-grid--count-1{grid-template-columns:minmax(0,440px);justify-content:center}
+.editorial-grid.editorial-grid--single{grid-template-columns:1fr}
+.products-grid.products-grid--count-2{grid-template-columns:repeat(2,minmax(0,520px));justify-content:center}
+.products-grid.products-grid--count-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:1100px){
+  .products-grid.products-grid--count-4{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:720px){
+  .products-grid.products-grid--count-1,
+  .products-grid.products-grid--count-2,
+  .products-grid.products-grid--count-4{grid-template-columns:1fr}
+}
+
+/* Admin Individual Discounts, Popup Controls, and Home Page Showcase Controls */
+.admin-banner-header-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+.admin-popup-enable-toggle{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:.08em;color:#183a2c;cursor:pointer;text-transform:uppercase}
+.admin-popup-enable-toggle input{accent-color:#183a2c;width:15px;height:15px;cursor:pointer}
+.admin-banner-btn-gold{background:linear-gradient(135deg,#F3E2B3 0%,#D4B06E 55%,#A8803A 100%);color:#0B0B0B;border:1px solid #C9A25B}
+.admin-banner-btn-gold:hover{background:#C9A25B;color:#0B0B0B;border-color:#A8803A}
+.admin-price-card{transition:opacity .2s ease,border-color .2s ease,background .2s ease}
+.admin-price-card.is-excluded{opacity:.72;background:#f8f7f3}
+.admin-price-card-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.admin-price-card-include{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:700;color:#181917;cursor:pointer}
+.admin-price-card-include input{accent-color:#183a2c;width:15px;height:15px;cursor:pointer}
+.admin-only-this-btn{padding:4px 9px;border:1px solid #c9b896;background:#fdfaf2;color:#7d5d24;font-size:10px;font-weight:700;letter-spacing:.06em;border-radius:4px;text-transform:uppercase;cursor:pointer;white-space:nowrap;transition:background .2s,color .2s}
+.admin-only-this-btn:hover{background:#183a2c;border-color:#183a2c;color:#fff}
+.admin-price-card-meta{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#7c7970}
+.admin-price-card-dual-inputs{display:grid;grid-template-columns:1fr 1.25fr;gap:8px}
+.admin-price-card-dual-inputs .admin-price-card-input-wrap{background:#faf9f6;border:1px solid #d7d4cb;padding:4px 8px;border-radius:3px}
+.admin-price-card-dual-inputs .admin-price-card-input-wrap input{border:0;background:transparent;padding:4px 0;font-size:13px}
+.admin-home-custom-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;padding:12px 16px;background:#f4f7f5;border:1px solid #c4dcd0;border-radius:6px;font-size:12px;color:#183a2c}
+.admin-stock-pill.is-home{background:#fef8ec;color:#8a5d14;border:1px solid #ebd19a}
+.admin-stock-pill.is-shop-only{background:#f1f0eb;color:#68665e;border:1px solid #dad7cd}
+.admin-home-toggle-btn,.admin-discount-jump-btn{padding:7px 10px;font-size:10px;font-weight:700;letter-spacing:.07em;border-radius:5px;cursor:pointer;transition:all .2s ease}
+.admin-home-toggle-btn.is-on{background:#fef8ec;border:1px solid #e2be76;color:#7c5210}
+.admin-home-toggle-btn.is-on:hover{background:#8a5d14;border-color:#8a5d14;color:#fff}
+.admin-home-toggle-btn.is-off{background:#183a2c;border:1px solid #183a2c;color:#fff}
+.admin-home-toggle-btn.is-off:hover{background:#245440}
+.admin-discount-jump-btn{background:#f5f3ed;border:1px solid #cfc9ba;color:#2e2e29}
+.admin-discount-jump-btn:hover{background:#11120f;border-color:#11120f;color:#fff}

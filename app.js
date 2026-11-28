@@ -5,18 +5,7 @@ const defaultFragrances = [
   { id: 'levoria', title: 'Lévoria', upper: 'LÉVORIA', category: 'FOR HER', tagline: 'A softer form of power.', intro: 'Elegance is unforgettable.', description: 'Golden vanilla, luminous fruits and warm woods in a graceful, lasting signature.', story: 'A fragrance that feels like the first golden light of evening.', image: 'wj-noir-levoria.jpg', altImage: 'dark-collection.webp', gallery: ['wj-noir-levoria-studio.jpg','wj-noir-levoria-box.jpg','wj-noir-levoria-model.jpg','wj-noir-levoria.jpg'], galleryAlt: ['WJ NOIR Lévoria for her perfume bottle on a clean white background','WJ NOIR Lévoria perfume presented in a black gift box','A woman holding the WJ NOIR Lévoria for her perfume','WJ NOIR Lévoria perfume bottle with warm gold accents'], video: 'wj-noir-levoria-film.mp4', photoPosition: 'center', price: 2499, showPrice: true, tones: ['VANILLA', 'FRUITY', 'WOODY'], notes: [{type:'TOP NOTE',note:'Vanilla',description:'Sweet & gourmand'},{type:'HEART NOTE',note:'Fruity',description:'Juicy & elegant'},{type:'BASE NOTE',note:'Woody',description:'Warm & lasting'}], number:'03', texture:'#8c5553' }
 ];
 
-function loadStoredCustomProducts(){
-  try {
-    const raw = localStorage.getItem('wj-noir-custom-products');
-    if(!raw) return [];
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
-  } catch(e) {
-    return [];
-  }
-}
-
-let fragrances = [...defaultFragrances, ...loadStoredCustomProducts()];
+let fragrances = [...defaultFragrances];
 
 const DEFAULT_SALE_BANNER = '/assets/wj-noir-11-11-sale-banner.jpg';
 function resolveAssetUrl(src){
@@ -89,6 +78,9 @@ let activeSale = {
 let saleCountdownInterval=null;
 let salePopupTimer=null;
 let catalogRealtimeChannel=null;
+let saleSettingsFetchPromise=null;
+let pendingBannerDraft=null;
+let adminDraftDirty={ sales:false, products:false };
 
 try {
   const cached = JSON.parse(localStorage.getItem('wj-noir-sale-settings-cache') || 'null');
@@ -104,28 +96,72 @@ try {
   }
 } catch(e) {}
 
-function loadDeletedProductIds(){
+function safeLocalSet(key, value){
   try {
-    const fromSale = activeSale?.custom_prices?.__deleted_ids;
-    if (Array.isArray(fromSale)) return fromSale;
-    const raw = localStorage.getItem('wj-noir-deleted-products');
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    localStorage.setItem(key, JSON.stringify(value));
   } catch(e) {
-    return [];
+    console.warn(`Local cache skipped for ${key}:`, e?.name || e);
   }
 }
 
-function loadOutOfStockIds(){
+function readLocalArray(key){
   try {
-    const fromSale = activeSale?.custom_prices?.__out_of_stock_ids;
-    if (Array.isArray(fromSale)) return fromSale;
-    const raw = localStorage.getItem('wj-noir-out-of-stock-products');
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
   } catch(e) {
-    return [];
+    return null;
   }
+}
+
+function loadStoredCustomProducts(){
+  const fromSale = activeSale?.custom_prices?.__custom_products;
+  const fromStorage = readLocalArray('wj-noir-custom-products');
+  if (Array.isArray(fromSale) && Array.isArray(fromStorage)) {
+    const merged = [...fromStorage];
+    fromSale.forEach(item => {
+      if (item?.id && !merged.some(m => m.id === item.id)) merged.push(item);
+    });
+    return merged;
+  }
+  return Array.isArray(fromSale) ? fromSale : (fromStorage || []);
+}
+
+function loadDeletedProductIds(){
+  const fromSale = activeSale?.custom_prices?.__deleted_ids;
+  if (Array.isArray(fromSale)) return fromSale;
+  return readLocalArray('wj-noir-deleted-products') || [];
+}
+
+function loadOutOfStockIds(){
+  const fromSale = activeSale?.custom_prices?.__out_of_stock_ids;
+  if (Array.isArray(fromSale)) return fromSale;
+  return readLocalArray('wj-noir-out-of-stock-products') || [];
+}
+
+function loadHomeProductIds(){
+  const fromSale = activeSale?.custom_prices?.__home_product_ids;
+  if (Array.isArray(fromSale)) return fromSale;
+  if (fromSale === null) return null;
+  return readLocalArray('wj-noir-home-products');
+}
+
+function getHomeFragrances(){
+  const customHomeIds = loadHomeProductIds();
+  if (Array.isArray(customHomeIds) && customHomeIds.length) {
+    const matched = customHomeIds
+      .map(id => fragrances.find(p => p.id === id))
+      .filter(Boolean);
+    if (matched.length) return matched;
+  }
+  return fragrances;
+}
+
+function isPopupEnabled(){
+  const explicit = activeSale?.custom_prices?.__popup_enabled;
+  if (typeof explicit === 'boolean') return explicit;
+  return activeSale ? activeSale.is_active !== false : true;
 }
 
 function isProductOutOfStock(productId){
@@ -138,21 +174,35 @@ function isProductDeleted(productId){
 
 function updateMenuDrawerScents(){
   const container = document.querySelector('.menu-scents');
-  if(!container) return;
-  container.innerHTML = `<p class="menu-section-label">OUR FRAGRANCES</p>` +
-    fragrances.map(p => `
-      <a class="menu-scent" href="/fragrance/${p.id}" data-close="menu">
-        <span>${p.number}</span>
-        <span>${escapeHtml(p.title)}${p.outOfStock ? ' <small style="font-size:9px;color:#b91c1c;letter-spacing:.08em;margin-left:6px">OUT OF STOCK</small>' : ''}</span>
-        <span aria-hidden="true">↗</span>
-      </a>
-    `).join('');
+  if(container){
+    container.innerHTML = `<p class="menu-section-label">OUR FRAGRANCES</p>` +
+      fragrances.map(p => `
+        <a class="menu-scent" href="/fragrance/${p.id}" data-close="menu">
+          <span>${p.number}</span>
+          <span>${escapeHtml(p.title)}${p.outOfStock ? ' <small style="font-size:9px;color:#b91c1c;letter-spacing:.08em;margin-left:6px">OUT OF STOCK</small>' : ''}</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      `).join('');
+  }
+  document.querySelectorAll('.site-footer .footer-grid > div').forEach(col => {
+    const heading = col.querySelector('.footer-heading');
+    if (heading && heading.textContent.trim().toUpperCase() === 'SIGNATURES') {
+      col.innerHTML = `<div class="footer-heading">SIGNATURES</div>` +
+        fragrances.map(p => `<a href="/fragrance/${p.id}">${escapeHtml(p.title)} <span>↗</span></a>`).join('');
+    }
+  });
 }
 
 function rebuildFragrancesCatalog(){
   const deletedIds = loadDeletedProductIds();
   const oosIds = loadOutOfStockIds();
-  const customList = loadStoredCustomProducts().filter(cp => !deletedIds.includes(cp.id));
+  const customList = loadStoredCustomProducts()
+    .filter(cp => cp?.id && !deletedIds.includes(cp.id))
+    .map(cp => ({
+      ...cp,
+      altImage: cp.altImage || cp.image,
+      gallery: Array.isArray(cp.gallery) && cp.gallery.length ? cp.gallery : [cp.image]
+    }));
   const activeDefaults = defaultFragrances.filter(df => !deletedIds.includes(df.id));
   const combined = [...activeDefaults, ...customList];
   fragrances = combined.map((p, idx) => ({
@@ -163,7 +213,7 @@ function rebuildFragrancesCatalog(){
   const prevLen = cart.length;
   cart = cart.filter(item => fragrances.some(p => p.id === item.id));
   if (cart.length !== prevLen) {
-    try { localStorage.setItem(cartStorageKey, JSON.stringify(cart)); } catch(e){}
+    safeLocalSet(cartStorageKey, cart);
   }
   updateMenuDrawerScents();
 }
@@ -195,6 +245,10 @@ function refreshViewOnBackgroundSync(){
   if(path === '/admin'){
     lastRenderedSignature = nextSignature;
     if(document.querySelector('.admin-navbar')){
+      if(adminDraftDirty.sales || adminDraftDirty.products || pendingBannerDraft){
+        refreshAdminOrdersViewOnly();
+        return;
+      }
       getSupabase().then(client => renderAdminDashboard(client)).catch(()=>{});
     }
     return;
@@ -208,6 +262,17 @@ function refreshViewOnBackgroundSync(){
   }
   lastRenderedSignature = nextSignature;
   route({ preserveScroll: true });
+}
+
+function isProductInSaleScope(p, sale = activeSale){
+  if(!p || !sale) return false;
+  if(sale.target_type === 'all') return true;
+  if(sale.target_type === 'category') return sale.target_category === p.category;
+  if(sale.target_type === 'custom'){
+    const list = Array.isArray(sale.target_product_ids) ? sale.target_product_ids : [];
+    return list.includes(p.id);
+  }
+  return false;
 }
 
 function getProductPricing(p){
@@ -224,7 +289,12 @@ function getProductPricing(p){
     return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
   }
 
-  // 1. Separate custom product sale price
+  // Always enforce scope (all, category, or selected custom products) before applying prices
+  if(!isProductInSaleScope(p, activeSale)){
+    return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
+  }
+
+  // 1. Separate custom product sale price within scope
   if(activeSale.custom_prices && activeSale.custom_prices[p.id] !== undefined && activeSale.custom_prices[p.id] !== null){
     const customVal = Number(activeSale.custom_prices[p.id]);
     if(customVal > 0 && customVal < orig){
@@ -236,59 +306,74 @@ function getProductPricing(p){
   }
 
   // 2. Scoped percentage fallback
-  let applies = false;
-  if(activeSale.target_type === 'all'){
-    applies = true;
-  } else if(activeSale.target_type === 'category'){
-    applies = activeSale.target_category === p.category;
-  } else if(activeSale.target_type === 'custom'){
-    const list = Array.isArray(activeSale.target_product_ids) ? activeSale.target_product_ids : [];
-    applies = list.includes(p.id);
-  }
-  if(!applies){
-    return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
-  }
   const discount = Math.max(0, Math.min(100, Number(activeSale.discount_percentage) || 0));
   if(discount <= 0){
     return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
   }
   const finalPrice = Math.round(orig * (1 - (discount / 100)));
+  if(finalPrice >= orig){
+    return { isSale:false, originalPrice:orig, finalPrice:orig, discountPercent:0 };
+  }
   return { isSale:true, originalPrice:orig, finalPrice, discountPercent:discount };
 }
 
+function updateOpenPopupBannerIfNeeded(){
+  const modal = document.getElementById('sale-popup-modal');
+  if(!modal) return;
+  const img = modal.querySelector('.sale-popup-image-wrap img');
+  const resolved = resolveBannerImageUrl(activeSale?.banner_image);
+  if(img && img.getAttribute('src') !== resolved){
+    delete img.dataset.fallbackApplied;
+    img.src = resolved;
+  }
+  const kicker = modal.querySelector('.sale-popup-kicker');
+  if(kicker && activeSale?.campaign_title){
+    kicker.textContent = `LIMITED TIME · ${activeSale.campaign_title}`;
+  }
+}
+
 async function fetchSaleSettings(){
-  try {
-    const client = await getSupabase();
-    const { data, error } = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
-    if(!error && data){
-      activeSale = {
-        ...activeSale,
-        ...data,
-        custom_prices: (data.custom_prices && typeof data.custom_prices === 'object')
-          ? data.custom_prices
-          : (activeSale?.custom_prices || { 'the-office': 2499, 'ice-desire': 2082, 'levoria': 1999 })
-      };
-      if(Array.isArray(activeSale.custom_prices?.__deleted_ids)){
-        localStorage.setItem('wj-noir-deleted-products', JSON.stringify(activeSale.custom_prices.__deleted_ids));
+  const run = (async () => {
+    try {
+      const client = await getSupabase();
+      const { data, error } = await client.from('sale_settings').select('*').eq('id', 'active').maybeSingle();
+      if(!error && data){
+        activeSale = {
+          ...activeSale,
+          ...data,
+          custom_prices: (data.custom_prices && typeof data.custom_prices === 'object')
+            ? data.custom_prices
+            : (activeSale?.custom_prices || { 'the-office': 2499, 'ice-desire': 2082, 'levoria': 1999 })
+        };
+        if(Array.isArray(activeSale.custom_prices?.__deleted_ids)){
+          safeLocalSet('wj-noir-deleted-products', activeSale.custom_prices.__deleted_ids);
+        }
+        if(Array.isArray(activeSale.custom_prices?.__out_of_stock_ids)){
+          safeLocalSet('wj-noir-out-of-stock-products', activeSale.custom_prices.__out_of_stock_ids);
+        }
+        if(Array.isArray(activeSale.custom_prices?.__custom_products)){
+          safeLocalSet('wj-noir-custom-products', activeSale.custom_prices.__custom_products);
+        }
+        if(Array.isArray(activeSale.custom_prices?.__home_product_ids) || activeSale.custom_prices?.__home_product_ids === null){
+          safeLocalSet('wj-noir-home-products', activeSale.custom_prices.__home_product_ids);
+        }
+        safeLocalSet('wj-noir-sale-settings-cache', activeSale);
+        refreshViewOnBackgroundSync();
+        updateOpenPopupBannerIfNeeded();
+        checkAndShowSalePopup();
+        return;
       }
-      if(Array.isArray(activeSale.custom_prices?.__out_of_stock_ids)){
-        localStorage.setItem('wj-noir-out-of-stock-products', JSON.stringify(activeSale.custom_prices.__out_of_stock_ids));
-      }
-      if(Array.isArray(activeSale.custom_prices?.__custom_products)){
-        localStorage.setItem('wj-noir-custom-products', JSON.stringify(activeSale.custom_prices.__custom_products));
-      }
-      try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(activeSale)); } catch(e){}
-      refreshViewOnBackgroundSync();
-      checkAndShowSalePopup();
-      return;
+    } catch(err) {
+      // Falls back to cached activeSale
     }
-  } catch(err) {
-    // Falls back to cached activeSale
-  }
-  if(activeSale){
-    refreshViewOnBackgroundSync();
-    checkAndShowSalePopup();
-  }
+    if(activeSale){
+      refreshViewOnBackgroundSync();
+      updateOpenPopupBannerIfNeeded();
+      checkAndShowSalePopup();
+    }
+  })();
+  saleSettingsFetchPromise = run;
+  return run;
 }
 
 async function fetchProductsFromDatabase(){
@@ -310,7 +395,7 @@ async function fetchProductsFromDatabase(){
           story: row.story || row.tagline || '',
           image: row.image,
           altImage: row.alt_image || row.image,
-          gallery: Array.isArray(row.gallery) && row.gallery.length ? row.gallery : [row.image, row.image],
+          gallery: Array.isArray(row.gallery) && row.gallery.length ? row.gallery : [row.image],
           photoPosition: 'center',
           price: Number(row.price),
           showPrice: row.show_price ?? true,
@@ -321,13 +406,13 @@ async function fetchProductsFromDatabase(){
           isCustom: true
         }));
       const fallbackCustom = Array.isArray(activeSale?.custom_prices?.__custom_products)
-        ? activeSale.custom_prices.__custom_products.filter(cp => !deletedIds.includes(cp.id))
+        ? activeSale.custom_prices.__custom_products.filter(cp => cp?.id && !deletedIds.includes(cp.id))
         : [];
       const mergedCustom = [...dbCustom];
       fallbackCustom.forEach(fc => {
         if(!mergedCustom.some(mc => mc.id === fc.id)) mergedCustom.push(fc);
       });
-      localStorage.setItem('wj-noir-custom-products', JSON.stringify(mergedCustom));
+      safeLocalSet('wj-noir-custom-products', mergedCustom);
       refreshViewOnBackgroundSync();
     }
   } catch(e) {}
@@ -360,7 +445,7 @@ function saveCart(){
 }
 const arrow = `<span class="arrow-icon" aria-hidden="true">↗</span>`;
 const buttonLink = (href, title, variant='light') => `<a class="button ${variant === 'light' ? 'light-btn' : 'outline-btn'}" href="${href}"><span>${title}</span>${arrow}</a>`;
-function card(p, extra='', reveal=true) {
+function card(p, extra='', reveal=true, totalOverride=null) {
   const pricing = getProductPricing(p);
   const isOOS = Boolean(p.outOfStock || isProductOutOfStock(p.id));
   const priceMarkup = isOOS
@@ -374,36 +459,80 @@ function card(p, extra='', reveal=true) {
       ? `<span class="sale-badge">-${Math.round(pricing.discountPercent)}%</span>`
       : '');
 
-  const totalCatalogCount = String(fragrances.length).padStart(2, '0');
+  const totalCatalogCount = String(totalOverride ?? fragrances.length).padStart(2, '0');
   return `<article class="product-card ${extra} ${isOOS ? 'is-out-of-stock' : ''} ${reveal?'reveal':''}">
     <a class="product-image-wrap" href="/fragrance/${p.id}" aria-label="Discover ${escapeHtml(p.title)}">
-      <img loading="eager" decoding="async" src="${resolveAssetUrl(p.image)}" alt="WJ NOIR ${escapeHtml(p.title)} fragrance" style="object-position:${p.photoPosition}"/>
+      <img loading="eager" decoding="async" src="${resolveAssetUrl(p.image)}" alt="WJ NOIR ${escapeHtml(p.title)} fragrance" style="object-position:${p.photoPosition || 'center'}"/>
       ${badge}
       <span class="product-hover">${isOOS ? 'OUT OF STOCK · VIEW DETAILS ↗' : 'DISCOVER FRAGRANCE ↗'}</span>
       <span class="product-number">${p.number} / ${totalCatalogCount}</span>
     </a>
     <div class="product-card-info">
       <div>
-        <span class="eyebrow">${p.category} · EAU DE PARFUM</span>
+        <span class="eyebrow">${escapeHtml(p.category)} · EAU DE PARFUM</span>
         <h3>${escapeHtml(p.title)}</h3>
-        <p>${p.tagline}</p>
+        <p>${escapeHtml(p.tagline)}</p>
         ${priceMarkup}
       </div>
       <a class="round-arrow" aria-label="View ${escapeHtml(p.title)}" href="/fragrance/${p.id}">↗</a>
     </div>
   </article>`;
 }
-function home() { return `
+function formatNumberWord(n){
+  const words = ['ZERO','ONE','TWO','THREE','FOUR','FIVE','SIX','SEVEN','EIGHT','NINE','TEN','ELEVEN','TWELVE'];
+  return words[n] || String(n);
+}
+function gridCountClass(n){
+  if(n <= 1) return 'products-grid--count-1';
+  if(n === 2) return 'products-grid--count-2';
+  if(n === 3) return 'products-grid--count-3';
+  return 'products-grid--count-4';
+}
+function pickEditorialSpotlights(homeList){
+  const list = homeList.length ? homeList : fragrances;
+  const isDefaultThree = list.length === 3 && list[0]?.id === 'the-office' && list[1]?.id === 'ice-desire' && list[2]?.id === 'levoria';
+  if(isDefaultThree){
+    return [
+      { prod: list[1], theme: 'cold', photo: `${ASSET}wj-noir-ice-desire-water.jpg`, kicker: '01 / FRESH. REFINED. UNTOUCHED.', titleHtml: 'ICE <em>DESIRE.</em>' },
+      { prod: list[2], theme: 'warm', photo: `${ASSET}wj-noir-levoria.jpg`, kicker: '02 / SOFT. GOLDEN. UNFORGETTABLE.', titleHtml: '<em>LÉVORIA.</em>' }
+    ];
+  }
+  const customs = list.filter(p => p.isCustom);
+  const nonCustoms = list.filter(p => !p.isCustom);
+  const ordered = [...customs, ...nonCustoms.slice().reverse()];
+  const chosen = ordered.slice(0, 2);
+  return chosen.map((prod, idx) => ({
+    prod,
+    theme: idx === 0 ? 'cold' : 'warm',
+    photo: prod.id === 'ice-desire' ? `${ASSET}wj-noir-ice-desire-water.jpg` : resolveAssetUrl(prod.image),
+    kicker: `0${idx + 1} / ${escapeHtml((prod.tones || []).slice(0, 3).join('. ') || prod.category)}${(prod.tones || []).length ? '.' : ''}`,
+    titleHtml: `<em>${escapeHtml(prod.upper)}.</em>`
+  }));
+}
+function home() {
+  const homeList = getHomeFragrances();
+  const count = homeList.length;
+  const countWordUpper = formatNumberWord(count);
+  const countWordCap = countWordUpper.charAt(0) + countWordUpper.slice(1).toLowerCase();
+  const spotlights = pickEditorialSpotlights(homeList);
+  const heroTitleLine = count === 1
+    ? `${escapeHtml(homeList[0].upper)}.<br/>ONE UNMISTAKABLE PRESENCE.`
+    : `${countWordUpper} SIGNATURES.<br/>ONE UNMISTAKABLE PRESENCE.`;
+  return `
   <main>
-    <section class="hero" id="hero" aria-label="WJ NOIR fragrance film campaign"><div class="hero-video-wrap"><video id="hero-video" class="hero-video" muted loop playsinline preload="none" poster="${ASSET}the-office-poster.jpg"><source src="${ASSET}the-office-hero.mp4" type="video/mp4"/></video></div><div class="hero-shade"></div><div class="hero-noise"></div><div class="hero-top-copy"><p class="hero-intro animate-in">For those who choose their own way.<br/>Your presence. Your signature. Your rules.</p></div><div class="hero-proof animate-in" aria-label="Three signature fragrances"><div class="hero-fragrance-orbit"><img src="${ASSET}wj-noir-the-office.jpg" alt="" decoding="async" fetchpriority="low"/><img src="${ASSET}wj-noir-ice-desire.jpg" alt="" decoding="async" fetchpriority="low"/><img src="${ASSET}wj-noir-levoria.jpg" alt="" decoding="async" fetchpriority="low"/></div><p>THREE SIGNATURES.<br/>ONE UNMISTAKABLE PRESENCE.</p></div><div class="hero-content"><p class="eyebrow hero-kicker animate-in"><span class="line-accent"></span>THE WORLD OF WJ NOIR <span class="kicker-index">— 001</span></p><h1 class="animate-in hero-heading">WEAR YOUR<br/><em>PRESENCE.</em></h1><p class="hero-description animate-in">An entrance you feel.<br/>An impression that stays.</p></div><div class="hero-actions animate-in">${buttonLink('/about','DISCOVER THE HOUSE','outline')}${buttonLink('/shop','SHOP THE COLLECTION')}</div><div class="hero-bottom"><span class="hero-scroll">SCROLL TO DISCOVER <span class="scroll-line"></span></span><span>01 / 03 — THE SIGNATURE COLLECTION</span><span class="hero-video-mark">FILM 001&nbsp; ↗</span></div></section>
+    <section class="hero" id="hero" aria-label="WJ NOIR fragrance film campaign"><div class="hero-video-wrap"><video id="hero-video" class="hero-video" muted loop playsinline preload="none" poster="${ASSET}the-office-poster.jpg"><source src="${ASSET}the-office-hero.mp4" type="video/mp4"/></video></div><div class="hero-shade"></div><div class="hero-noise"></div><div class="hero-top-copy"><p class="hero-intro animate-in">For those who choose their own way.<br/>Your presence. Your signature. Your rules.</p></div><div class="hero-proof animate-in" aria-label="${count} signature fragrances"><div class="hero-fragrance-orbit">${homeList.map(p=>`<img src="${resolveAssetUrl(p.image)}" alt="" decoding="async" fetchpriority="low"/>`).join('')}</div><p>${heroTitleLine}</p></div><div class="hero-content"><p class="eyebrow hero-kicker animate-in"><span class="line-accent"></span>THE WORLD OF WJ NOIR <span class="kicker-index">— 001</span></p><h1 class="animate-in hero-heading">WEAR YOUR<br/><em>PRESENCE.</em></h1><p class="hero-description animate-in">An entrance you feel.<br/>An impression that stays.</p></div><div class="hero-actions animate-in">${buttonLink('/about','DISCOVER THE HOUSE','outline')}${buttonLink('/shop','SHOP THE COLLECTION')}</div><div class="hero-bottom"><span class="hero-scroll">SCROLL TO DISCOVER <span class="scroll-line"></span></span><span>01 / ${String(Math.max(count, 1)).padStart(2,'0')} — THE SIGNATURE COLLECTION</span><span class="hero-video-mark">FILM 001&nbsp; ↗</span></div></section>
     <section class="about-intro section-pad" id="story"><span class="eyebrow ink-muted">THE HOUSE OF WJ NOIR</span><p>We create fragrances for those who choose their own way. Each scent is thoughtfully composed to express individuality, leave a lasting impression, and feel unmistakably yours.</p><a class="about-intro-link" href="/about">OUR STORY <span>↗</span></a></section>
-    <section class="products-section most-wanted-section" id="collection"><div class="section-heading-row reveal"><div><span class="eyebrow ink-muted">THE WJ NOIR COLLECTION</span><h2>MOST WANTED</h2></div><a class="most-wanted-explore" href="/shop">EXPLORE ALL <span>↗</span></a></div><div class="products-grid">${fragrances.map(p=>card(p,'most-wanted-card')).join('')}</div><div class="under-products reveal"><span>THREE DISTINCT WORLDS. ONE UNMISTAKABLE PRESENCE.</span><span>50 ML / EAU DE PARFUM</span></div></section>
-    <section class="collection-banner" id="after-hours"><div class="collection-bg"><img loading="eager" decoding="async" src="${ASSET}dark-collection.webp" alt="WJ NOIR three perfumes on dark wet volcanic rocks and water"/></div><div class="collection-gradient"></div><div class="collection-copy reveal"><div class="eyebrow light-muted"><span class="line-accent"></span>THE COLLECTION / NO. 01</div><h2>AFTER<br/><em>HOURS.</em></h2><p>Dark. Distinct. Uncompromising.<br/>A signature that refuses to go unnoticed.</p>${buttonLink('/shop','EXPLORE COLLECTION')}</div><div class="banner-footnote">THE NOIR EDIT&nbsp; / &nbsp;WJ FRAGRANCE HOUSE</div></section>
-    <section class="editorial-section" id="universes"><div class="editorial-heading section-pad reveal"><span class="eyebrow ink-muted">BEYOND THE ORDINARY / 002</span><h2>Three scents.<br/><em>Infinite expression.</em></h2><p>Every signature has its own world. Find the one that feels like yours.</p></div><div class="editorial-grid"><a href="/fragrance/ice-desire" class="editorial-card cold reveal"><div class="editorial-photo"><img loading="eager" decoding="async" src="${ASSET}wj-noir-ice-desire-water.jpg" alt="Ice Desire perfume among snow, mountains and icy reflective water"/></div><div class="editorial-copy"><span>01 / FRESH. REFINED. UNTOUCHED.</span><div><h3>ICE <em>DESIRE.</em></h3><span class="editorial-arrow">↗</span></div></div></a><a href="/fragrance/levoria" class="editorial-card warm reveal"><div class="editorial-photo"><img loading="eager" decoding="async" src="${ASSET}wj-noir-levoria.jpg" alt="Lévoria deep burgundy perfume with vanilla blossoms and warm sunlight"/></div><div class="editorial-copy"><span>02 / SOFT. GOLDEN. UNFORGETTABLE.</span><div><h3><em>LÉVORIA.</em></h3><span class="editorial-arrow">↗</span></div></div></a></div></section>
+    <section class="products-section most-wanted-section" id="collection"><div class="section-heading-row reveal"><div><span class="eyebrow ink-muted">THE WJ NOIR COLLECTION</span><h2>MOST WANTED</h2></div><a class="most-wanted-explore" href="/shop">EXPLORE ALL <span>↗</span></a></div><div class="products-grid ${gridCountClass(count)}">${homeList.map((p, idx)=>card({...p, number: String(idx+1).padStart(2,'0')},'most-wanted-card', true, count)).join('')}</div><div class="under-products reveal"><span>${countWordUpper} DISTINCT WORLD${count === 1 ? '' : 'S'}. ONE UNMISTAKABLE PRESENCE.</span><span>50 ML / EAU DE PARFUM</span></div></section>
+    <section class="collection-banner" id="after-hours"><div class="collection-bg"><img loading="eager" decoding="async" src="${ASSET}dark-collection.webp" alt="WJ NOIR perfumes on dark wet volcanic rocks and water"/></div><div class="collection-gradient"></div><div class="collection-copy reveal"><div class="eyebrow light-muted"><span class="line-accent"></span>THE COLLECTION / NO. 01</div><h2>AFTER<br/><em>HOURS.</em></h2><p>Dark. Distinct. Uncompromising.<br/>A signature that refuses to go unnoticed.</p>${buttonLink('/shop','EXPLORE COLLECTION')}</div><div class="banner-footnote">THE NOIR EDIT&nbsp; / &nbsp;WJ FRAGRANCE HOUSE</div></section>
+    <section class="editorial-section" id="universes"><div class="editorial-heading section-pad reveal"><span class="eyebrow ink-muted">BEYOND THE ORDINARY / 002</span><h2>${count === 1 ? 'One scent.' : `${countWordCap} scents.`}<br/><em>Infinite expression.</em></h2><p>Every signature has its own world. Find the one that feels like yours.</p></div><div class="editorial-grid ${spotlights.length===1?'editorial-grid--single':''}">${spotlights.map(s=>`<a href="/fragrance/${s.prod.id}" class="editorial-card ${s.theme} reveal"><div class="editorial-photo"><img loading="eager" decoding="async" src="${s.photo}" alt="WJ NOIR ${escapeHtml(s.prod.title)} fragrance"/></div><div class="editorial-copy"><span>${s.kicker}</span><div><h3>${s.titleHtml}</h3><span class="editorial-arrow">↗</span></div></div></a>`).join('')}</div></section>
     <section class="quote-section"><div class="quote-outline">WJ NOIR</div><div class="quote-center reveal"><div class="eyebrow gold-muted">THE HOUSE PHILOSOPHY</div><div class="quote-mark">“</div><blockquote>Wear your presence.<br/><em>Leave your story.</em></blockquote><div class="quote-symbol">✦</div></div></section>
     <section class="closing-visual"><img loading="eager" decoding="async" src="${ASSET}dark-collection.webp" alt="WJ NOIR collection displayed beside a reflective alpine lake"/><div class="closing-overlay"></div><div class="closing-content reveal"><span class="eyebrow">WJ NOIR / THE COLLECTION</span><h2>YOUR NEXT<br/><em>SIGNATURE.</em></h2>${buttonLink('/shop','DISCOVER ALL FRAGRANCES')}</div></section>
   </main>`; }
-function shop() { return `<main class="interior-page"><section class="page-intro shop-intro"><span class="eyebrow ink-muted">WJ NOIR / THE COLLECTION</span><h1>Find your <em>signature.</em></h1><p>Three distinct expressions of the unforgettable. Discover your world.</p></section><div class="shop-filter-row"><span>THE COMPLETE COLLECTION / ${String(fragrances.length).padStart(2, '0')}</span><span>EAU DE PARFUM · 50 ML</span></div><section class="shop-products section-pad"><div class="products-grid">${fragrances.map(p=>card(p)).join('')}</div></section><section class="shop-visual"><img src="${ASSET}dark-collection-alt.webp" alt="WJ NOIR fragrance collection on glossy black rocks" loading="eager" decoding="async"/><div class="shop-visual-copy"><span class="eyebrow">A WORLD OF DISTINCTION</span><h2>THE NOIR <em>EDIT.</em></h2></div></section></main>`; }
+function shop() {
+  const count = fragrances.length;
+  const word = formatNumberWord(count).toLowerCase();
+  return `<main class="interior-page"><section class="page-intro shop-intro"><span class="eyebrow ink-muted">WJ NOIR / THE COLLECTION</span><h1>Find your <em>signature.</em></h1><p>${count === 1 ? 'One distinct expression' : `${word.charAt(0).toUpperCase() + word.slice(1)} distinct expressions`} of the unforgettable. Discover your world.</p></section><div class="shop-filter-row"><span>THE COMPLETE COLLECTION / ${String(count).padStart(2, '0')}</span><span>EAU DE PARFUM · 50 ML</span></div><section class="shop-products section-pad"><div class="products-grid ${gridCountClass(count)}">${fragrances.map(p=>card(p)).join('')}</div></section><section class="shop-visual"><img src="${ASSET}dark-collection-alt.webp" alt="WJ NOIR fragrance collection on glossy black rocks" loading="eager" decoding="async"/><div class="shop-visual-copy"><span class="eyebrow">A WORLD OF DISTINCTION</span><h2>THE NOIR <em>EDIT.</em></h2></div></section></main>`;
+}
 function about() {
   return `<main class="interior-page about-editorial-page">
     <section class="about-editorial-intro section-pad reveal">
@@ -446,16 +575,19 @@ function about() {
 }
 function product(p) {
   const related = fragrances.filter(other=>other.id!==p.id);
-  const gallery = p.gallery || [p.image,p.altImage,p.image,p.altImage];
+  const rawGallery = (Array.isArray(p.gallery) && p.gallery.length) ? p.gallery : [p.image];
+  const gallery = rawGallery.filter(Boolean);
+  const hasMultipleGallery = gallery.length > 1;
+  const hasFilm = Boolean(p.video) || ['the-office', 'ice-desire', 'levoria'].includes(p.id);
   const film = p.video || 'the-office-hero.mp4';
   const filmPoster = p.id === 'levoria' ? 'wj-noir-levoria-studio.jpg' : p.id === 'ice-desire' ? 'wj-noir-ice-desire-studio.jpg' : 'the-office-poster.jpg';
   const galleryMarkup = `<div class="product-gallery product-gallery--interactive" aria-label="${escapeHtml(p.title)} fragrance gallery">
         <div class="product-gallery-track" id="product-gallery-track" aria-label="Swipe through product images">
           ${gallery.map((image,index)=>`<figure class="product-gallery-slide" data-gallery-slide="${index}"><button type="button" class="product-gallery-zoom-trigger" data-gallery-zoom="${index}" aria-label="Zoom ${escapeHtml(p.title)} image ${index+1}"><img src="${resolveAssetUrl(image)}" data-fallback="${ASSET}dark-collection.webp" alt="${escapeHtml(p.galleryAlt?.[index]||`WJ NOIR ${p.title} fragrance photograph ${index+1}`)}" width="768" height="1024" loading="eager" fetchpriority="${index===0?'high':'low'}" decoding="async"/><span class="gallery-zoom-hint" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg></span></button></figure>`).join('')}
         </div>
-        <div class="product-gallery-thumbnails" role="group" aria-label="Choose a product image">
+        ${hasMultipleGallery ? `<div class="product-gallery-thumbnails" role="group" aria-label="Choose a product image">
           ${gallery.map((image,index)=>`<button type="button" class="product-gallery-thumbnail${index===0?' is-active':''}" data-gallery-index="${index}" aria-label="Show image ${index+1}" aria-pressed="${index===0}"><img src="${resolveAssetUrl(image)}" alt="" width="72" height="88" loading="${index===0?'eager':'lazy'}" fetchpriority="low" decoding="async"/></button>`).join('')}
-        </div>
+        </div>` : ''}
         <div class="product-image-zoom" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Zoomed ${escapeHtml(p.title)} product image">
           <button type="button" class="product-image-zoom-backdrop" data-gallery-zoom-close aria-label="Close zoomed image"></button>
           <button type="button" class="product-image-zoom-close" data-gallery-zoom-close aria-label="Close zoomed image">×</button>
@@ -538,7 +670,7 @@ function product(p) {
           : `<button type="button" class="purchase-button purchase-primary" data-buy-now="${p.id}" tabindex="-1">BUY NOW <span>↗</span></button>`
         }
       </div>`;
-  return `<main class="interior-page product-page product-page--premium"><section class="product-detail-layout">${galleryMarkup}${infoMarkup}</section>${stickyPurchase}<section class="product-film" aria-label="${escapeHtml(p.title)} fragrance film"><video class="product-film-video" muted loop playsinline preload="none" poster="${ASSET+filmPoster}" aria-label="Cinematic WJ NOIR ${escapeHtml(p.title)} perfume film"><source src="${ASSET+film}" type="video/mp4"/></video></section><section class="related-products section-pad"><div class="section-heading-row"><div><span class="eyebrow ink-muted">CONTINUE EXPLORING</span><h2>YOU MAY ALSO <em>LOVE.</em></h2></div><a class="text-link" href="/shop">VIEW ALL <span>↗</span></a></div><div class="products-grid related-grid">${related.map(other=>card(other)).join('')}</div></section></main>`;
+  return `<main class="interior-page product-page product-page--premium"><section class="product-detail-layout">${galleryMarkup}${infoMarkup}</section>${stickyPurchase}${hasFilm ? `<section class="product-film" aria-label="${escapeHtml(p.title)} fragrance film"><video class="product-film-video" muted loop playsinline preload="none" poster="${ASSET+filmPoster}" aria-label="Cinematic WJ NOIR ${escapeHtml(p.title)} perfume film"><source src="${ASSET+film}" type="video/mp4"/></video></section>` : ''}<section class="related-products section-pad"><div class="section-heading-row"><div><span class="eyebrow ink-muted">CONTINUE EXPLORING</span><h2>YOU MAY ALSO <em>LOVE.</em></h2></div><a class="text-link" href="/shop">VIEW ALL <span>↗</span></a></div><div class="products-grid ${gridCountClass(related.length)} related-grid">${related.map(other=>card(other)).join('')}</div></section></main>`;
 }
 function notFound(){return `<main class="not-found"><span class="eyebrow">PAGE NOT FOUND</span><h1>Lost your <em>scent?</em></h1><a class="button dark-btn" href="/">RETURN HOME <span>↗</span></a></main>`;}
 
@@ -574,27 +706,44 @@ function setupCountdownTimer(){
   saleCountdownInterval=setInterval(update,1000);
 }
 
-function compressImageFile(file, maxWidth = 1200, maxHeight = 1600, quality = 0.85) {
+function compressImageFile(file, maxWidth = 820, maxHeight = 1120, quality = 0.80, maxChars = 190000, background = '#0B0B0B') {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = reject;
     reader.onload = e => {
       const img = new Image();
-      img.onerror = reject;
+      img.onerror = () => reject(new Error('Unsupported or unreadable image format. Please choose a JPG, PNG, or WebP file.'));
       img.onload = () => {
-        let w = img.width;
-        let h = img.height;
-        if (w > maxWidth || h > maxHeight) {
-          const ratio = Math.min(maxWidth / w, maxHeight / h);
-          w = Math.round(w * ratio);
-          h = Math.round(h * ratio);
+        const renderAtScale = (scaleFactor, q) => {
+          let w = Math.max(1, Math.round(img.width * scaleFactor));
+          let h = Math.max(1, Math.round(img.height * scaleFactor));
+          if (w > maxWidth || h > maxHeight) {
+            const ratio = Math.min(maxWidth / w, maxHeight / h);
+            w = Math.max(1, Math.round(w * ratio));
+            h = Math.max(1, Math.round(h * ratio));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (background) {
+            ctx.fillStyle = background;
+            ctx.fillRect(0, 0, w, h);
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          return canvas.toDataURL('image/jpeg', q);
+        };
+
+        let result = renderAtScale(1, quality);
+        const qualities = [0.72, 0.62, 0.52];
+        for (const q of qualities) {
+          if (result.length <= maxChars) break;
+          result = renderAtScale(1, q);
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        if (result.length > maxChars) {
+          result = renderAtScale(0.75, 0.55);
+        }
+        resolve(result);
       };
       img.src = e.target.result;
     };
@@ -602,28 +751,34 @@ function compressImageFile(file, maxWidth = 1200, maxHeight = 1600, quality = 0.
   });
 }
 
+function getBannerSignature(){
+  const raw = resolveBannerImageUrl(activeSale?.banner_image);
+  return `${raw.length}:${raw.slice(0, 64)}:${raw.slice(-32)}`;
+}
+
 function isSalePopupDismissed(){
   try {
-    // Clear any persistent 24-hour block from localStorage so users/testers aren't locked out
     localStorage.removeItem('wj-noir-sale-popup-dismissed-at');
     localStorage.removeItem('wj-noir-sale-popup-dismissed');
   } catch(e){}
 
   try {
-    // Clear session dismissal on page reload so testing always triggers the popup
     const navEntries = performance.getEntriesByType('navigation');
     if (navEntries.length > 0 && navEntries[0].type === 'reload') {
       sessionStorage.removeItem('wj-noir-sale-popup-dismissed-at');
+      sessionStorage.removeItem('wj-noir-sale-popup-dismissed-sig');
       return false;
     }
   } catch(e){}
 
   try {
     const dismissedAt = sessionStorage.getItem('wj-noir-sale-popup-dismissed-at');
+    const dismissedSig = sessionStorage.getItem('wj-noir-sale-popup-dismissed-sig');
     if(!dismissedAt) return false;
+    // If admin saved a new popup image, do not suppress the new image
+    if(dismissedSig && dismissedSig !== getBannerSignature()) return false;
     const past = Number(dismissedAt);
     if(isNaN(past)) return false;
-    // Suppress for 10 minutes within the same browsing session
     return (Date.now() - past) < (10 * 60 * 1000);
   } catch(e) {
     return false;
@@ -633,30 +788,42 @@ function isSalePopupDismissed(){
 function markSalePopupDismissed(){
   try {
     sessionStorage.setItem('wj-noir-sale-popup-dismissed-at', String(Date.now()));
+    sessionStorage.setItem('wj-noir-sale-popup-dismissed-sig', getBannerSignature());
   } catch(e) {}
 }
 
-function renderAndOpenSalePopup(){
+async function renderAndOpenSalePopup(){
   if(routePath() !== '/') return;
-  if(activeSale && activeSale.is_active === false) return;
+  // Wait briefly for initial Supabase sale_settings fetch so a new uploaded banner shows instead of default
+  if(saleSettingsFetchPromise){
+    try {
+      await Promise.race([
+        saleSettingsFetchPromise,
+        new Promise(resolve => setTimeout(resolve, 1500))
+      ]);
+    } catch(e) {}
+  }
+  if(routePath() !== '/') return;
+  if(!isPopupEnabled()) return;
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
   const bannerSrc = resolveBannerImageUrl(activeSale?.banner_image);
+  const campaignTitle = activeSale?.campaign_title || 'LIMITED TIME OFFER';
   const modal = document.createElement('div');
   modal.id = 'sale-popup-modal';
   modal.className = 'sale-popup-overlay';
   modal.innerHTML = `
     <div class="sale-popup-backdrop" data-close-sale-popup aria-label="Dismiss sale popup"></div>
-    <div class="sale-popup-container" role="dialog" aria-modal="true" aria-label="11.11 Big Sale Announcement">
+    <div class="sale-popup-container" role="dialog" aria-modal="true" aria-label="${escapeHtml(campaignTitle)}">
       <button type="button" class="sale-popup-close" data-close-sale-popup aria-label="Close sale announcement">×</button>
-      <a href="/shop" class="sale-popup-image-wrap" data-close-sale-popup aria-label="Shop the 11.11 Big Sale">
-        <img src="${escapeHtml(bannerSrc)}" data-fallback="${DEFAULT_SALE_BANNER}" alt="${escapeHtml(activeSale?.campaign_title || '11.11 Big Sale')}" loading="eager" decoding="async"/>
+      <a href="/shop" class="sale-popup-image-wrap" data-close-sale-popup aria-label="Shop ${escapeHtml(campaignTitle)}">
+        <img src="${escapeHtml(bannerSrc)}" data-fallback="${DEFAULT_SALE_BANNER}" alt="${escapeHtml(campaignTitle)}" loading="eager" decoding="async"/>
       </a>
       <div class="sale-popup-footer">
-        <span class="sale-popup-kicker">LIMITED TIME · 11.11</span>
+        <span class="sale-popup-kicker">${escapeHtml(campaignTitle)}</span>
         <a href="/shop" class="sale-popup-btn" data-close-sale-popup>
-          <span>SHOP THE SALE</span>
+          <span>SHOP THE COLLECTION</span>
           <span class="popup-btn-arrow" aria-hidden="true">↗</span>
         </a>
         <button type="button" class="sale-popup-no-thanks" data-close-sale-popup>No thanks</button>
@@ -721,25 +888,24 @@ function checkAndShowSalePopup(){
     }
     return;
   }
-  if(activeSale && activeSale.is_active === false) return;
+  if(!isPopupEnabled()) return;
   const now = new Date();
   if(activeSale?.start_date && new Date(activeSale.start_date) > now) return;
   if(activeSale?.end_date && new Date(activeSale.end_date) < now) return;
   if(isSalePopupDismissed()) return;
   if(document.getElementById('sale-popup-modal')) return;
 
-  // Preload offer image so it paints immediately at 7s
+  // Preload offer image so it paints immediately
   const preloadBanner = new Image();
   preloadBanner.src = resolveBannerImageUrl(activeSale?.banner_image);
 
-  // If timer is already running towards 7 seconds, let it complete
   if(salePopupTimer) return;
 
-  // Open reliably 7 seconds after entering website
+  // Open ~4.5s after landing on homepage
   salePopupTimer = setTimeout(() => {
     salePopupTimer = null;
     renderAndOpenSalePopup();
-  }, 7000);
+  }, 4500);
 }
 let revealObserver = null;
 let revealScrollHandler = null;
@@ -952,10 +1118,11 @@ function setMeta(selector,content,create){
 }
 function updateSeo(path,p){
   const privateRoute=['/checkout','/order-confirmed','/admin'].includes(path);
+  const safeProdImage = p ? (String(p.image || '').startsWith('data:') ? '/assets/dark-collection.webp' : resolveAssetUrl(p.image)) : '/assets/dark-collection.webp';
   const seo=p?{
     title:`${p.title} Perfume | WJ NOIR Pakistan`,
     description:`${p.title} by WJ NOIR — ${p.description} Explore the 50 ml Eau de Parfum and order in Pakistan.`,
-    image:`${ASSET}${p.image}`,
+    image:safeProdImage,
     index:true
   }:(SEO_ROUTES[path]||{
     title:'Page Not Found | WJ NOIR',
@@ -1017,7 +1184,7 @@ function updateSeo(path,p){
       name:`WJ NOIR ${p.title}`,
       brand:{'@type':'Brand',name:'WJ NOIR'},
       description:p.description,
-      image:(p.gallery||[p.image]).map(file=>new URL(ASSET+file,SITE_ORIGIN).href),
+      image:(p.gallery?.length ? p.gallery : [p.image]).filter(img => !String(img || '').startsWith('data:')).map(file=>new URL(resolveAssetUrl(file),SITE_ORIGIN).href),
       category:'Eau de Parfum',
       size:'50 ml',
       url:canonicalUrl,
@@ -1037,6 +1204,10 @@ function route(options = {}){
   const preserveScroll = Boolean(options?.preserveScroll);
   const previousScrollY = preserveScroll ? window.scrollY : 0;
   const path=routePath();
+  if(path !== '/admin'){
+    pendingBannerDraft=null;
+    adminDraftDirty={ sales:false, products:false };
+  }
   if(adminChannel){getSupabase().then(client=>client.removeChannel(adminChannel)).catch(error=>console.error('Unable to close the admin live-update channel.',error));adminChannel=null;}
   if(!path.startsWith('/fragrance/') && saleCountdownInterval){
     clearInterval(saleCountdownInterval);
@@ -1361,11 +1532,28 @@ async function loadAdminDashboard(client){
       }
     });
 }
+function refreshAdminOrdersViewOnly(){
+  const countBadge = document.getElementById('tab-orders-count');
+  if(countBadge) countBadge.textContent = String(adminOrders.length);
+  const stats = document.querySelectorAll('#admin-tab-orders .admin-stats strong');
+  if(stats.length >= 2){
+    const totalRevenue = adminOrders.filter(order=>order.status!=='cancelled').reduce((sum,order)=>sum+Number(order.total_amount),0);
+    stats[0].textContent = String(adminOrders.length);
+    stats[1].textContent = `PKR ${totalRevenue.toLocaleString('en-PK')}`;
+  }
+  const delAllBtn = document.getElementById('admin-delete-all');
+  if(delAllBtn) delAllBtn.disabled = adminOrders.length === 0;
+  renderAdminOrders();
+}
 async function refreshAdminOrders(client){
   const {data,error}=await client.from('orders').select('*, order_items(*)').order('created_at',{ascending:false});
   if(error)throw new Error(error.message);
   adminOrders=data||[];
-  renderAdminDashboard(client);
+  if(document.querySelector('.admin-navbar')){
+    refreshAdminOrdersViewOnly();
+  } else {
+    renderAdminDashboard(client);
+  }
 }
 function formatForDateTimeLocal(isoString){
   if(!isoString) return '';
@@ -1375,6 +1563,26 @@ function formatForDateTimeLocal(isoString){
     const pad=n=>String(n).padStart(2,'0');
     return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   } catch(e){ return ''; }
+}
+
+function getSaleCardInitialState(p, s, customIds, customPrices){
+  let inScope = false;
+  if(s.target_type === 'all') inScope = true;
+  else if(s.target_type === 'category') inScope = s.target_category === p.category;
+  else if(s.target_type === 'custom') inScope = customIds.includes(p.id);
+
+  const explicitPrice = customPrices[p.id];
+  const fallbackPct = Math.max(0, Math.min(100, Number(s.discount_percentage) || 0));
+  let salePrice = p.price;
+  if(inScope && explicitPrice !== undefined && explicitPrice !== null && Number(explicitPrice) > 0){
+    salePrice = Number(explicitPrice);
+  } else if(inScope && fallbackPct > 0){
+    salePrice = Math.round(p.price * (1 - fallbackPct / 100));
+  }
+  const discountPct = (inScope && salePrice < p.price)
+    ? Math.max(0, Math.min(100, Math.round(((p.price - salePrice) / p.price) * 10000) / 100))
+    : 0;
+  return { inScope, salePrice, discountPct };
 }
 
 function renderAdminSaleSectionMarkup(){
@@ -1400,13 +1608,15 @@ function renderAdminSaleSectionMarkup(){
     'ice-desire': 2082,
     'levoria': 1999
   };
+  const popupActive = isPopupEnabled();
+  const initialBannerUrl = pendingBannerDraft || resolveBannerImageUrl(s.banner_image);
 
   return `
     <section class="admin-sale-section" id="admin-sale-section">
       <div class="admin-sale-header">
         <div>
-          <span class="eyebrow ink-muted">WJ NOIR / BULK CONTROL</span>
-          <h2>Sale Settings</h2>
+          <span class="eyebrow ink-muted">WJ NOIR / SALE &amp; POPUP CONTROL</span>
+          <h2>Sale &amp; Discount Settings</h2>
         </div>
         <div class="sale-switch-wrap">
           <span class="sale-switch-label" id="sale-toggle-status-label">${s.is_active ? 'SALE IS ON' : 'SALE IS OFF'}</span>
@@ -1419,14 +1629,14 @@ function renderAdminSaleSectionMarkup(){
       <div class="admin-sale-form">
         <div class="admin-sale-field">
           <label for="admin-sale-title">Campaign Headline</label>
-          <input id="admin-sale-title" value="${escapeHtml(s.campaign_title || '11.11 BIG SALE')}" placeholder="e.g. 11.11 BIG SALE"/>
+          <input id="admin-sale-title" value="${escapeHtml(s.campaign_title || '11.11 BIG SALE')}" placeholder="e.g. Eid Sale or New Launch Offer"/>
         </div>
         <div class="admin-sale-field">
-          <label for="admin-sale-discount">Discount % (Bulk Formula)</label>
-          <input type="number" step="0.01" min="0" max="100" id="admin-sale-discount" value="${s.discount_percentage ?? 16.67}" placeholder="e.g. 16.67 or 50"/>
+          <label for="admin-sale-discount">Bulk Discount % (Applied on Auto-Calc / Unpriced Products)</label>
+          <input type="number" step="0.01" min="0" max="100" id="admin-sale-discount" value="${s.discount_percentage ?? 16.67}" placeholder="e.g. 20"/>
         </div>
         <div class="admin-sale-field">
-          <label>Apply To</label>
+          <label>Apply Discount To</label>
           <div class="admin-scope-options">
             <label class="admin-scope-radio">
               <input type="radio" name="admin-sale-scope" value="all" ${s.target_type === 'all' ? 'checked' : ''}/>
@@ -1438,13 +1648,14 @@ function renderAdminSaleSectionMarkup(){
             </label>
             <label class="admin-scope-radio">
               <input type="radio" name="admin-sale-scope" value="custom" ${s.target_type === 'custom' ? 'checked' : ''}/>
-              <span>Specific Selected Products</span>
+              <span>Specific Selected Products (1 or More)</span>
             </label>
           </div>
           <div id="admin-category-select-wrap" style="display:${s.target_type === 'category' ? 'block' : 'none'};margin-top:6px">
             <select id="admin-sale-category">
-              <option value="FOR HIM" ${s.target_category === 'FOR HIM' ? 'selected' : ''}>FOR HIM (The Office, Ice Desire)</option>
-              <option value="FOR HER" ${s.target_category === 'FOR HER' ? 'selected' : ''}>FOR HER (Lévoria)</option>
+              <option value="FOR HIM" ${s.target_category === 'FOR HIM' ? 'selected' : ''}>FOR HIM</option>
+              <option value="FOR HER" ${s.target_category === 'FOR HER' ? 'selected' : ''}>FOR HER</option>
+              <option value="UNISEX" ${s.target_category === 'UNISEX' ? 'selected' : ''}>UNISEX</option>
             </select>
           </div>
           <div id="admin-custom-products-wrap" class="admin-custom-products" style="display:${s.target_type === 'custom' ? 'flex' : 'none'}">
@@ -1457,24 +1668,31 @@ function renderAdminSaleSectionMarkup(){
           </div>
         </div>
         <div class="admin-sale-field">
-          <label for="admin-sale-start">Start Date & Time (Optional)</label>
+          <label for="admin-sale-start">Start Date &amp; Time (Optional)</label>
           <input type="datetime-local" id="admin-sale-start" value="${formatForDateTimeLocal(s.start_date)}"/>
-          <label for="admin-sale-end" style="margin-top:10px">End Date & Time (Optional)</label>
+          <label for="admin-sale-end" style="margin-top:10px">End Date &amp; Time (Optional)</label>
           <input type="datetime-local" id="admin-sale-end" value="${formatForDateTimeLocal(s.end_date)}"/>
         </div>
         <div class="admin-sale-field admin-sale-field--full">
-          <label>Sale Popup Image (Ultra-Luxury Modal on Website Entry)</label>
+          <label>Homepage Entry Popup Image</label>
           <div class="admin-banner-preview-box">
-            <img id="admin-sale-banner-preview" class="admin-banner-thumb" src="${escapeHtml(resolveBannerImageUrl(s.banner_image))}" alt="Sale Banner Preview"/>
+            <img id="admin-sale-banner-preview" class="admin-banner-thumb" src="${escapeHtml(initialBannerUrl)}" alt="Sale Banner Preview"/>
             <div class="admin-banner-controls">
-              <strong>Active Popup Graphic</strong>
-              <p style="font-size:12px;color:#78766e;margin:0 0 6px">This poster is presented inside the ultra-luxury popup 2 seconds after a visitor lands on the homepage. Upload any new campaign artwork or reset to the 11.11 poster.</p>
+              <div class="admin-banner-header-row">
+                <strong>Active Popup Graphic</strong>
+                <label class="admin-popup-enable-toggle">
+                  <input type="checkbox" id="admin-popup-enabled-toggle" ${popupActive ? 'checked' : ''}/>
+                  <span>Show Popup on Homepage Entry</span>
+                </label>
+              </div>
+              <p style="font-size:12px;color:#78766e;margin:0 0 6px">Shown inside the entry modal ~4.5 seconds after a visitor lands on the homepage. Upload any poster or new perfume banner and save immediately.</p>
               <div class="admin-banner-actions">
-                <input type="file" id="admin-sale-banner-file" accept="image/png, image/jpeg, image/webp" style="display:none"/>
+                <input type="file" id="admin-sale-banner-file" accept="image/*" style="display:none"/>
                 <button type="button" id="admin-banner-upload-trigger" class="button admin-banner-btn">📁 UPLOAD NEW IMAGE</button>
+                <button type="button" id="admin-banner-save-now" class="button admin-banner-btn admin-banner-btn-gold">💾 SAVE POPUP IMAGE</button>
                 <button type="button" id="admin-banner-reset-trigger" class="button admin-banner-btn admin-banner-btn-secondary">RESET TO 11.11 POSTER</button>
               </div>
-              <span id="admin-banner-filename" style="font-size:11px;color:#8c897f;display:none;margin-top:4px"></span>
+              <span id="admin-banner-filename" style="font-size:11px;color:#1e4b37;display:${pendingBannerDraft ? 'block' : 'none'};margin-top:4px;font-weight:600">${pendingBannerDraft ? 'New popup image ready — click SAVE POPUP IMAGE to publish.' : ''}</span>
             </div>
           </div>
         </div>
@@ -1483,23 +1701,38 @@ function renderAdminSaleSectionMarkup(){
       <div class="admin-separate-prices">
         <div class="admin-separate-prices-header">
           <div>
-            <h3>Separate Product Sale Prices (PKR)</h3>
-            <p>Customize individual sale prices separately per product, or click auto-calculate from the bulk discount %.</p>
+            <h3>Individual Product Discounts (PKR or %)</h3>
+            <p>Discount any 1 product alone using <strong>Only This</strong> / the checkbox on any card, or set a custom Discount % or PKR sale price per perfume.</p>
           </div>
-          <button type="button" id="admin-autocalc-prices" class="button outline-btn" style="padding:6px 14px;font-size:11px;cursor:pointer">⚡ Auto-Calculate from Discount %</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="admin-autocalc-prices" class="button outline-btn" style="padding:6px 14px;font-size:11px;cursor:pointer">⚡ Apply Bulk % to Included</button>
+          </div>
         </div>
         <div class="admin-separate-prices-grid">
           ${fragrances.map(p => {
-            const currentPrice = customPrices[p.id] !== undefined ? customPrices[p.id] : (p.id === 'levoria' ? 1999 : Math.round(p.price * (1 - (s.discount_percentage || 16.67) / 100)));
+            const st = getSaleCardInitialState(p, s, customIds, customPrices);
             return `
-              <div class="admin-price-card">
-                <div class="admin-price-card-title">
-                  <span>${escapeHtml(p.title)}</span>
-                  <span class="admin-price-card-orig">Orig: PKR ${p.price.toLocaleString('en-PK')}</span>
+              <div class="admin-price-card ${st.inScope ? '' : 'is-excluded'}" data-price-card="${p.id}">
+                <div class="admin-price-card-top">
+                  <label class="admin-price-card-include">
+                    <input type="checkbox" class="admin-card-include-check" data-product-id="${p.id}" ${st.inScope ? 'checked' : ''}/>
+                    <span>${escapeHtml(p.title)}</span>
+                  </label>
+                  <button type="button" class="admin-only-this-btn" data-only-product-sale="${p.id}" title="Apply discount only to ${escapeHtml(p.title)}">Only This</button>
                 </div>
-                <div class="admin-price-card-input-wrap">
-                  <span>PKR</span>
-                  <input type="number" step="1" min="1" max="99999" id="admin-price-input-${p.id}" class="admin-custom-price-input" data-product-id="${p.id}" value="${currentPrice}"/>
+                <div class="admin-price-card-meta">
+                  <span>${escapeHtml(p.category)}</span>
+                  <span class="admin-price-card-orig">Regular: PKR ${p.price.toLocaleString('en-PK')}</span>
+                </div>
+                <div class="admin-price-card-dual-inputs">
+                  <div class="admin-price-card-input-wrap">
+                    <span>% OFF</span>
+                    <input type="number" step="0.01" min="0" max="99" id="admin-pct-input-${p.id}" class="admin-custom-pct-input" data-product-id="${p.id}" value="${st.discountPct}"/>
+                  </div>
+                  <div class="admin-price-card-input-wrap">
+                    <span>PKR</span>
+                    <input type="number" step="1" min="1" max="999999" id="admin-price-input-${p.id}" class="admin-custom-price-input" data-product-id="${p.id}" value="${st.salePrice}"/>
+                  </div>
                 </div>
                 <span class="admin-price-card-savings" id="admin-price-savings-${p.id}" style="font-size:11px;color:#8c897f"></span>
               </div>
@@ -1543,37 +1776,74 @@ function setupAdminSaleControls(client){
   const categorySelect = document.getElementById('admin-sale-category');
   const customWrap = document.getElementById('admin-custom-products-wrap');
   const customChecks = document.querySelectorAll('.admin-custom-product-check');
+  const cardIncludeChecks = document.querySelectorAll('.admin-card-include-check');
   const customPriceInputs = document.querySelectorAll('.admin-custom-price-input');
+  const customPctInputs = document.querySelectorAll('.admin-custom-pct-input');
+  const onlyThisBtns = document.querySelectorAll('[data-only-product-sale]');
   const autoCalcBtn = document.getElementById('admin-autocalc-prices');
   const previewTbody = document.getElementById('admin-sale-preview-tbody');
   const saveBtn = document.getElementById('admin-save-sale');
 
-  let stagedBanner = resolveBannerImageUrl(activeSale?.banner_image);
+  let stagedBanner = pendingBannerDraft || resolveBannerImageUrl(activeSale?.banner_image);
+  const popupEnabledToggle = document.getElementById('admin-popup-enabled-toggle');
   const fileInput = document.getElementById('admin-sale-banner-file');
   const uploadTrigger = document.getElementById('admin-banner-upload-trigger');
+  const savePopupNowBtn = document.getElementById('admin-banner-save-now');
   const resetTrigger = document.getElementById('admin-banner-reset-trigger');
   const bannerPreview = document.getElementById('admin-sale-banner-preview');
   const bannerFilename = document.getElementById('admin-banner-filename');
+
+  const markSalesDirty = () => { adminDraftDirty.sales = true; };
+
+  const getSelectedScope = () => {
+    let selectedScope = 'all';
+    scopeRadios.forEach(r => { if(r.checked) selectedScope = r.value; });
+    return selectedScope;
+  };
+
+  const setScopeRadio = (val) => {
+    scopeRadios.forEach(r => { r.checked = (r.value === val); });
+  };
+
+  const getIncludedSet = () => {
+    const scope = getSelectedScope();
+    const selectedCategory = categorySelect.value;
+    const checkedIds = new Set([...customChecks].filter(c => c.checked).map(c => c.value));
+    const included = new Set();
+    fragrances.forEach(p => {
+      if(scope === 'all') included.add(p.id);
+      else if(scope === 'category' && p.category === selectedCategory) included.add(p.id);
+      else if(scope === 'custom' && checkedIds.has(p.id)) included.add(p.id);
+    });
+    return included;
+  };
 
   uploadTrigger?.addEventListener('click', () => fileInput?.click());
 
   fileInput?.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
+    fileInput.value = '';
     if (!file) return;
     uploadTrigger.disabled = true;
     uploadTrigger.textContent = 'OPTIMIZING...';
     try {
-      const dataUrl = await compressImageFile(file);
+      const dataUrl = await compressImageFile(file, 820, 1120, 0.80, 190000, '#0B0B0B');
       stagedBanner = dataUrl;
-      if (bannerPreview) bannerPreview.src = dataUrl;
+      pendingBannerDraft = dataUrl;
+      markSalesDirty();
+      if (popupEnabledToggle) popupEnabledToggle.checked = true;
+      if (bannerPreview) {
+        delete bannerPreview.dataset.fallbackApplied;
+        bannerPreview.src = dataUrl;
+      }
       if (bannerFilename) {
-        bannerFilename.textContent = `Ready: ${file.name} (auto-optimized). Click SAVE SALE SETTINGS to publish.`;
+        bannerFilename.textContent = `Ready: ${file.name} (auto-optimized). Click SAVE POPUP IMAGE to publish.`;
         bannerFilename.style.display = 'block';
       }
-      showToast('Image loaded and optimized. Click SAVE SALE SETTINGS to publish sitewide.');
+      showToast('New popup image loaded! Click SAVE POPUP IMAGE to publish.');
     } catch (err) {
       console.error('Failed to process uploaded image file.', err);
-      showToast('Could not process this image. Please choose another.');
+      showToast(err?.message || 'Could not process this image. Please choose a JPG, PNG, or WebP file.');
     } finally {
       uploadTrigger.disabled = false;
       uploadTrigger.textContent = '📁 UPLOAD NEW IMAGE';
@@ -1581,141 +1851,65 @@ function setupAdminSaleControls(client){
   });
 
   resetTrigger?.addEventListener('click', () => {
-    stagedBanner = '/assets/wj-noir-11-11-sale-banner.jpg';
-    if (bannerPreview) bannerPreview.src = stagedBanner;
+    stagedBanner = DEFAULT_SALE_BANNER;
+    pendingBannerDraft = DEFAULT_SALE_BANNER;
+    markSalesDirty();
+    if (bannerPreview) {
+      delete bannerPreview.dataset.fallbackApplied;
+      bannerPreview.src = stagedBanner;
+    }
     if (bannerFilename) {
-      bannerFilename.textContent = 'Reset to original 11.11 campaign poster.';
+      bannerFilename.textContent = 'Reset to original 11.11 poster. Click SAVE POPUP IMAGE to publish.';
       bannerFilename.style.display = 'block';
     }
-    showToast('Reset to 11.11 poster. Click SAVE SALE SETTINGS to publish.');
+    showToast('Reset to 11.11 poster. Click SAVE POPUP IMAGE to publish.');
   });
 
-  const getCustomPricesFromInputs = () => {
+  const buildCustomPricesPayload = (isChecked, scope, includedSet) => {
     const prices = {
       __deleted_ids: loadDeletedProductIds(),
       __out_of_stock_ids: loadOutOfStockIds(),
-      __custom_products: loadStoredCustomProducts()
+      __custom_products: loadStoredCustomProducts(),
+      __home_product_ids: loadHomeProductIds(),
+      __popup_enabled: popupEnabledToggle ? popupEnabledToggle.checked : true
     };
     customPriceInputs.forEach(input => {
       const pid = input.dataset.productId;
-      const val = Number(input.value);
-      if(pid && val > 0){
+      const prod = fragrances.find(f => f.id === pid);
+      if(!prod) return;
+      const isIncluded = isChecked && includedSet.has(pid);
+      if(!isIncluded){
+        // Explicitly omit excluded product IDs so backend create_order never applies custom_prices to them
+        return;
+      }
+      const val = Math.round(Number(input.value));
+      if(val > 0 && val < prod.price){
         prices[pid] = val;
+      } else {
+        // Keep full regular price if explicitly set to regular >= prod.price inside 'all' scope
+        prices[pid] = prod.price;
       }
     });
     return prices;
   };
 
-  autoCalcBtn?.addEventListener('click', () => {
-    const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
-    customPriceInputs.forEach(input => {
-      const pid = input.dataset.productId;
-      const prod = fragrances.find(p => p.id === pid);
-      if(prod){
-        const newPrice = Math.round(prod.price * (1 - (discount / 100)));
-        input.value = newPrice;
-      }
-    });
-    updatePreview();
-    showToast(`Recalculated prices from ${discount}% discount.`);
-  });
-
-  const updatePreview = () => {
-    const isChecked = toggle.checked;
-    toggleLabel.textContent = isChecked ? 'SALE IS ON' : 'SALE IS OFF';
-    const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
-    let selectedScope = 'all';
-    scopeRadios.forEach(r => { if(r.checked) selectedScope = r.value; });
-    categoryWrap.style.display = selectedScope === 'category' ? 'block' : 'none';
-    customWrap.style.display = selectedScope === 'custom' ? 'flex' : 'none';
-
-    const selectedCategory = categorySelect.value;
-    const selectedCustomIds = [...customChecks].filter(c => c.checked).map(c => c.value);
-    const enteredPrices = getCustomPricesFromInputs();
-
-    fragrances.forEach(p => {
-      const savingsEl = document.getElementById(`admin-price-savings-${p.id}`);
-      if(savingsEl){
-        const entered = enteredPrices[p.id];
-        if(entered && entered < p.price){
-          const diff = p.price - entered;
-          const pct = Math.round((diff / p.price) * 100);
-          savingsEl.textContent = `-${pct}% off (Saves PKR ${diff.toLocaleString('en-PK')})`;
-          savingsEl.style.color = '#a8803a';
-        } else if(entered && entered === p.price){
-          savingsEl.textContent = 'Regular Price (No discount)';
-          savingsEl.style.color = '#8c897f';
-        } else if(entered && entered > p.price){
-          savingsEl.textContent = 'Higher than regular price';
-          savingsEl.style.color = '#c2410c';
-        } else {
-          savingsEl.textContent = '';
-        }
-      }
-    });
-
-    previewTbody.innerHTML = fragrances.map(p => {
-      let applies = false;
-      if(isChecked){
-        if(selectedScope === 'all') applies = true;
-        else if(selectedScope === 'category') applies = p.category === selectedCategory;
-        else if(selectedScope === 'custom') applies = selectedCustomIds.includes(p.id);
-      }
-
-      let effectivePrice = p.price;
-      let statusText = '';
-      const isOOS = Boolean(p.outOfStock || isProductOutOfStock(p.id));
-
-      if(!isChecked){
-        statusText = '<span class="sale-preview-inactive">Standard (Sale OFF)</span>';
-      } else if(enteredPrices[p.id] !== undefined && enteredPrices[p.id] < p.price){
-        effectivePrice = enteredPrices[p.id];
-        const pct = Math.round(((p.price - effectivePrice) / p.price) * 100);
-        statusText = `<span class="sale-preview-active">Custom Sale Price (-${pct}%)</span>`;
-      } else if(applies && discount > 0){
-        effectivePrice = Math.round(p.price * (1 - (discount / 100)));
-        statusText = `<span class="sale-preview-active">Formula Active (-${discount}%)</span>`;
-      } else {
-        statusText = '<span class="sale-preview-inactive">Standard (Excluded)</span>';
-      }
-
-      if(isOOS){
-        statusText += ` <span class="admin-stock-pill is-oos" style="margin-left:6px">OUT OF STOCK</span>`;
-      }
-
-      return `<tr>
-        <td><strong>${escapeHtml(p.title)}</strong></td>
-        <td>${escapeHtml(p.category)}</td>
-        <td>PKR ${p.price.toLocaleString('en-PK')}</td>
-        <td><strong>PKR ${effectivePrice.toLocaleString('en-PK')}</strong></td>
-        <td>${statusText}</td>
-      </tr>`;
-    }).join('');
-  };
-
-  toggle.addEventListener('change', updatePreview);
-  discountInput.addEventListener('input', updatePreview);
-  scopeRadios.forEach(r => r.addEventListener('change', updatePreview));
-  categorySelect.addEventListener('change', updatePreview);
-  customChecks.forEach(c => c.addEventListener('change', updatePreview));
-  customPriceInputs.forEach(i => i.addEventListener('input', updatePreview));
-  updatePreview();
-
-  saveBtn.addEventListener('click', async () => {
-    saveBtn.disabled = true;
-    const origText = saveBtn.textContent;
-    saveBtn.textContent = 'SAVING...';
+  const persistSaleSettings = async (btn, savingLabel, successMsgBuilder) => {
+    if(btn){
+      btn.disabled = true;
+      btn.dataset.origText = btn.textContent;
+      btn.textContent = savingLabel;
+    }
     try {
       const isChecked = toggle.checked;
       const title = document.getElementById('admin-sale-title').value.trim() || '11.11 BIG SALE';
       const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
-      let selectedScope = 'all';
-      scopeRadios.forEach(r => { if(r.checked) selectedScope = r.value; });
+      const selectedScope = getSelectedScope();
       const selectedCategory = categorySelect.value;
       const selectedCustomIds = [...customChecks].filter(c => c.checked).map(c => c.value);
+      const includedSet = getIncludedSet();
       const startVal = document.getElementById('admin-sale-start').value;
       const endVal = document.getElementById('admin-sale-end').value;
-      const custom_prices = getCustomPricesFromInputs();
+      const custom_prices = buildCustomPricesPayload(isChecked, selectedScope, includedSet);
 
       const payload = {
         id: 'active',
@@ -1736,26 +1930,261 @@ function setupAdminSaleControls(client){
       if(error) throw new Error(error.message);
 
       activeSale = payload;
-      try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(payload)); } catch(e){}
+      pendingBannerDraft = null;
+      adminDraftDirty.sales = false;
+      safeLocalSet('wj-noir-sale-settings-cache', payload);
+      try {
+        sessionStorage.removeItem('wj-noir-sale-popup-dismissed-at');
+        sessionStorage.removeItem('wj-noir-sale-popup-dismissed-sig');
+      } catch(e){}
+      if(bannerFilename && stagedBanner === payload.banner_image){
+        bannerFilename.textContent = 'Published live on homepage!';
+      }
+      const saleBadge = document.querySelector('.admin-nav-badge-sale');
+      if(saleBadge){
+        saleBadge.classList.toggle('is-on', isChecked);
+        saleBadge.classList.toggle('is-off', !isChecked);
+        saleBadge.textContent = isChecked ? 'ON' : 'OFF';
+      }
       renderBag();
-      showToast(isChecked ? 'Sale settings saved. Prices updated successfully sitewide.' : 'Sale settings saved. Sale is OFF.');
+      rebuildFragrancesCatalog();
+      updateOpenPopupBannerIfNeeded();
+      showToast(successMsgBuilder(isChecked));
       updatePreview();
     } catch(err) {
       console.error('Unable to save sale settings.', err);
       showToast(err.message || 'Unable to save sale settings.');
     } finally {
-      saveBtn.disabled = false;
-      saveBtn.textContent = origText;
+      if(btn){
+        btn.disabled = false;
+        btn.textContent = btn.dataset.origText || 'SAVE SALE SETTINGS';
+      }
     }
+  };
+
+  savePopupNowBtn?.addEventListener('click', () => {
+    persistSaleSettings(
+      savePopupNowBtn,
+      'PUBLISHING...',
+      () => (popupEnabledToggle?.checked
+        ? 'Popup image published live! Visit homepage to see it.'
+        : 'Popup settings saved (popup is hidden).')
+    );
   });
+
+  saveBtn?.addEventListener('click', () => {
+    persistSaleSettings(
+      saveBtn,
+      'SAVING...',
+      (isChecked) => (isChecked
+        ? 'Sale settings saved. Prices & popup updated live across website!'
+        : 'Saved! Discounts are OFF across products.')
+    );
+  });
+
+  autoCalcBtn?.addEventListener('click', () => {
+    markSalesDirty();
+    const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
+    const includedSet = getIncludedSet();
+    customPriceInputs.forEach(input => {
+      const pid = input.dataset.productId;
+      if(!includedSet.has(pid)) return;
+      const prod = fragrances.find(p => p.id === pid);
+      if(prod){
+        const newPrice = Math.max(1, Math.round(prod.price * (1 - (discount / 100))));
+        input.value = newPrice;
+        const pctEl = document.getElementById(`admin-pct-input-${pid}`);
+        if(pctEl) pctEl.value = discount;
+      }
+    });
+    updatePreview();
+    showToast(`Applied ${discount}% discount to included products.`);
+  });
+
+  // Sync Discount % <-> PKR Price per individual product
+  customPctInputs.forEach(pctInput => {
+    pctInput.addEventListener('input', () => {
+      markSalesDirty();
+      const pid = pctInput.dataset.productId;
+      const prod = fragrances.find(p => p.id === pid);
+      const priceInput = document.getElementById(`admin-price-input-${pid}`);
+      if(!prod || !priceInput) return;
+      const pct = Math.max(0, Math.min(99, Number(pctInput.value) || 0));
+      priceInput.value = Math.max(1, Math.round(prod.price * (1 - (pct / 100))));
+      if(pct > 0){
+        if(!toggle.checked) toggle.checked = true;
+        const cardCheck = section.querySelector(`.admin-card-include-check[data-product-id="${pid}"]`);
+        if(cardCheck && !cardCheck.checked){
+          setScopeRadio('custom');
+          customChecks.forEach(c => { if(c.value === pid) c.checked = true; });
+        }
+      }
+      updatePreview();
+    });
+  });
+
+  customPriceInputs.forEach(priceInput => {
+    priceInput.addEventListener('input', () => {
+      markSalesDirty();
+      const pid = priceInput.dataset.productId;
+      const prod = fragrances.find(p => p.id === pid);
+      const pctInput = document.getElementById(`admin-pct-input-${pid}`);
+      if(!prod || !pctInput) return;
+      const val = Number(priceInput.value) || 0;
+      if(val > 0 && val < prod.price){
+        pctInput.value = Math.round(((prod.price - val) / prod.price) * 10000) / 100;
+        if(!toggle.checked) toggle.checked = true;
+        const cardCheck = section.querySelector(`.admin-card-include-check[data-product-id="${pid}"]`);
+        if(cardCheck && !cardCheck.checked){
+          setScopeRadio('custom');
+          customChecks.forEach(c => { if(c.value === pid) c.checked = true; });
+        }
+      } else {
+        pctInput.value = 0;
+      }
+      updatePreview();
+    });
+  });
+
+  // Toggle single product checkbox directly on a price card -> switches to custom selected products cleanly
+  cardIncludeChecks.forEach(chk => {
+    chk.addEventListener('change', () => {
+      markSalesDirty();
+      const currentIncluded = getIncludedSet();
+      const pid = chk.dataset.productId;
+      if(chk.checked) currentIncluded.add(pid);
+      else currentIncluded.delete(pid);
+      setScopeRadio('custom');
+      customChecks.forEach(c => { c.checked = currentIncluded.has(c.value); });
+      if(chk.checked && !toggle.checked) toggle.checked = true;
+      updatePreview();
+    });
+  });
+
+  // Top "Specific Selected Products" checkboxes stay synced with card checkboxes
+  customChecks.forEach(c => {
+    c.addEventListener('change', () => {
+      markSalesDirty();
+      updatePreview();
+    });
+  });
+
+  // 1-click "Only This" button -> discounts ONLY that 1 product cleanly
+  onlyThisBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      markSalesDirty();
+      const pid = btn.dataset.onlyProductSale;
+      const prod = fragrances.find(p => p.id === pid);
+      toggle.checked = true;
+      setScopeRadio('custom');
+      customChecks.forEach(c => { c.checked = (c.value === pid); });
+      if(prod){
+        const priceEl = document.getElementById(`admin-price-input-${pid}`);
+        const pctEl = document.getElementById(`admin-pct-input-${pid}`);
+        const currentPrice = Number(priceEl?.value || prod.price);
+        if(currentPrice >= prod.price){
+          const fallbackPct = Math.max(5, Math.min(90, Number(discountInput.value) || 20));
+          const discounted = Math.max(1, Math.round(prod.price * (1 - fallbackPct / 100)));
+          if(priceEl) priceEl.value = discounted;
+          if(pctEl) pctEl.value = fallbackPct;
+        }
+        pctEl?.focus();
+      }
+      updatePreview();
+      showToast(`Selected ONLY "${prod?.title || pid}". Set your % or PKR and click SAVE SALE SETTINGS.`);
+    });
+  });
+
+  const updatePreview = () => {
+    const isChecked = toggle.checked;
+    toggleLabel.textContent = isChecked ? 'SALE IS ON' : 'SALE IS OFF';
+    const discount = Math.max(0, Math.min(100, Number(discountInput.value) || 0));
+    const selectedScope = getSelectedScope();
+    categoryWrap.style.display = selectedScope === 'category' ? 'block' : 'none';
+    customWrap.style.display = selectedScope === 'custom' ? 'flex' : 'none';
+
+    const includedSet = getIncludedSet();
+
+    fragrances.forEach(p => {
+      const cardEl = section.querySelector(`[data-price-card="${p.id}"]`);
+      const cardChk = section.querySelector(`.admin-card-include-check[data-product-id="${p.id}"]`);
+      const priceEl = document.getElementById(`admin-price-input-${p.id}`);
+      const savingsEl = document.getElementById(`admin-price-savings-${p.id}`);
+      const inScope = includedSet.has(p.id);
+      if(cardChk) cardChk.checked = inScope;
+      if(cardEl) cardEl.classList.toggle('is-excluded', !inScope || !isChecked);
+
+      if(savingsEl){
+        const entered = Number(priceEl?.value || p.price);
+        if(!isChecked){
+          savingsEl.textContent = 'Sale toggle OFF · Regular Price';
+          savingsEl.style.color = '#8c897f';
+        } else if(!inScope){
+          savingsEl.textContent = 'Not selected · Regular Price';
+          savingsEl.style.color = '#8c897f';
+        } else if(entered > 0 && entered < p.price){
+          const diff = p.price - entered;
+          const pct = Math.round((diff / p.price) * 100);
+          savingsEl.textContent = `-${pct}% OFF · Saves PKR ${diff.toLocaleString('en-PK')}`;
+          savingsEl.style.color = '#1e4b37';
+        } else if(entered === p.price){
+          savingsEl.textContent = 'Regular Price (Set % or lower PKR for discount)';
+          savingsEl.style.color = '#8c897f';
+        } else {
+          savingsEl.textContent = 'Higher than regular price';
+          savingsEl.style.color = '#c2410c';
+        }
+      }
+    });
+
+    previewTbody.innerHTML = fragrances.map(p => {
+      const applies = isChecked && includedSet.has(p.id);
+      const entered = Number(document.getElementById(`admin-price-input-${p.id}`)?.value || p.price);
+      let effectivePrice = p.price;
+      let statusText = '';
+      const isOOS = Boolean(p.outOfStock || isProductOutOfStock(p.id));
+
+      if(!isChecked){
+        statusText = '<span class="sale-preview-inactive">Standard (Sale OFF)</span>';
+      } else if(!applies){
+        statusText = '<span class="sale-preview-inactive">Regular Price (Excluded)</span>';
+      } else if(entered > 0 && entered < p.price){
+        effectivePrice = Math.round(entered);
+        const pct = Math.round(((p.price - effectivePrice) / p.price) * 100);
+        statusText = `<span class="sale-preview-active">Discount Active (-${pct}%)</span>`;
+      } else if(discount > 0 && entered <= 0){
+        effectivePrice = Math.round(p.price * (1 - (discount / 100)));
+        statusText = `<span class="sale-preview-active">Formula Active (-${discount}%)</span>`;
+      } else {
+        statusText = '<span class="sale-preview-inactive">Regular Price (0% Off)</span>';
+      }
+
+      if(isOOS){
+        statusText += ` <span class="admin-stock-pill is-oos" style="margin-left:6px">OUT OF STOCK</span>`;
+      }
+
+      return `<tr>
+        <td><strong>${escapeHtml(p.title)}</strong></td>
+        <td>${escapeHtml(p.category)}</td>
+        <td>PKR ${p.price.toLocaleString('en-PK')}</td>
+        <td><strong>PKR ${effectivePrice.toLocaleString('en-PK')}</strong></td>
+        <td>${statusText}</td>
+      </tr>`;
+    }).join('');
+  };
+
+  toggle.addEventListener('change', () => { markSalesDirty(); updatePreview(); });
+  discountInput.addEventListener('input', () => { markSalesDirty(); updatePreview(); });
+  scopeRadios.forEach(r => r.addEventListener('change', () => { markSalesDirty(); updatePreview(); }));
+  categorySelect.addEventListener('change', () => { markSalesDirty(); updatePreview(); });
+  popupEnabledToggle?.addEventListener('change', markSalesDirty);
+  updatePreview();
 }
 
-async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStockIds, nextCustomProducts){
-  try {
-    localStorage.setItem('wj-noir-deleted-products', JSON.stringify(nextDeletedIds));
-    localStorage.setItem('wj-noir-out-of-stock-products', JSON.stringify(nextOutOfStockIds));
-    localStorage.setItem('wj-noir-custom-products', JSON.stringify(nextCustomProducts));
-  } catch(e){}
+async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStockIds, nextCustomProducts, overrides = {}){
+  safeLocalSet('wj-noir-deleted-products', nextDeletedIds);
+  safeLocalSet('wj-noir-out-of-stock-products', nextOutOfStockIds);
+  safeLocalSet('wj-noir-custom-products', nextCustomProducts);
 
   const existingSale = activeSale || {
     id: 'active',
@@ -1775,22 +2204,33 @@ async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStock
     }
   };
 
-  const baseCustomPrices = (existingSale.custom_prices && typeof existingSale.custom_prices === 'object')
-    ? { ...existingSale.custom_prices }
-    : { 'the-office': 2499, 'ice-desire': 2082, 'levoria': 1999 };
+  const baseCustomPrices = {
+    ...((existingSale.custom_prices && typeof existingSale.custom_prices === 'object')
+      ? existingSale.custom_prices
+      : { 'the-office': 2499, 'ice-desire': 2082, 'levoria': 1999 }),
+    ...(overrides.custom_prices_patch || {})
+  };
+
+  if(Array.isArray(overrides.remove_custom_price_ids)){
+    overrides.remove_custom_price_ids.forEach(pid => { delete baseCustomPrices[pid]; });
+  }
 
   baseCustomPrices.__deleted_ids = nextDeletedIds;
   baseCustomPrices.__out_of_stock_ids = nextOutOfStockIds;
   baseCustomPrices.__custom_products = nextCustomProducts;
+  if(overrides.home_product_ids !== undefined){
+    baseCustomPrices.__home_product_ids = overrides.home_product_ids;
+    safeLocalSet('wj-noir-home-products', overrides.home_product_ids);
+  }
 
   const nextPayload = {
     id: 'active',
-    is_active: Boolean(existingSale.is_active),
+    is_active: overrides.is_active !== undefined ? Boolean(overrides.is_active) : Boolean(existingSale.is_active),
     campaign_title: existingSale.campaign_title || '11.11 BIG SALE',
     discount_percentage: existingSale.discount_percentage ?? 16.67,
-    target_type: existingSale.target_type || 'all',
-    target_category: existingSale.target_category || null,
-    target_product_ids: Array.isArray(existingSale.target_product_ids) ? existingSale.target_product_ids : ['the-office', 'ice-desire', 'levoria'],
+    target_type: overrides.target_type || existingSale.target_type || 'all',
+    target_category: (overrides.target_type && overrides.target_type !== 'category') ? null : (existingSale.target_category || null),
+    target_product_ids: overrides.target_product_ids || (Array.isArray(existingSale.target_product_ids) ? existingSale.target_product_ids : ['the-office', 'ice-desire', 'levoria']),
     start_date: existingSale.start_date || null,
     end_date: existingSale.end_date || null,
     banner_image: existingSale.banner_image || '/assets/wj-noir-11-11-sale-banner.jpg',
@@ -1799,7 +2239,7 @@ async function syncCatalogStateToSupabase(client, nextDeletedIds, nextOutOfStock
   };
 
   activeSale = nextPayload;
-  try { localStorage.setItem('wj-noir-sale-settings-cache', JSON.stringify(nextPayload)); } catch(e){}
+  safeLocalSet('wj-noir-sale-settings-cache', nextPayload);
   rebuildFragrancesCatalog();
 
   if(client){
@@ -1813,32 +2253,45 @@ function renderAdminProductsMarkup(){
   const outOfStockIds = loadOutOfStockIds();
   const deletedCoreProducts = defaultFragrances.filter(d => deletedIds.includes(d.id));
   const oosCount = fragrances.filter(p => outOfStockIds.includes(p.id) || p.outOfStock).length;
+  const homeList = getHomeFragrances();
+  const homeIds = homeList.map(p => p.id);
+  const isHomeCustomized = Array.isArray(loadHomeProductIds());
 
   return `
     <div class="admin-products-section">
       <div class="admin-existing-products">
         <div class="admin-catalog-header-row">
           <div>
-            <span class="eyebrow ink-muted">WJ NOIR / INVENTORY &amp; CATALOGUE CONTROL</span>
-            <h2 style="margin:4px 0 0;font-family:var(--serif);font-size:28px;font-weight:400">Manage Perfumes · Stock &amp; Delete (${fragrances.length})</h2>
-            <p style="font-size:13px;color:#78766e;margin:6px 0 0">Mark any fragrance Out of Stock or In Stock, or delete products from the store. Every change syncs across the entire website immediately.</p>
+            <span class="eyebrow ink-muted">WJ NOIR / INVENTORY, HOME SHOWCASE &amp; CATALOGUE</span>
+            <h2 style="margin:4px 0 0;font-family:var(--serif);font-size:28px;font-weight:400">Manage Perfumes · Home Page &amp; Stock (${fragrances.length})</h2>
+            <p style="font-size:13px;color:#78766e;margin:6px 0 0">Choose which perfumes appear on the Home Page showcase, mark stock status, jump straight to set a 1-product discount, or delete products.</p>
           </div>
           <div class="admin-catalog-summary-pills">
+            <span class="admin-stock-pill is-home">🏠 ${homeList.length} ON HOME</span>
             <span class="admin-stock-pill is-instock">● ${fragrances.length - oosCount} IN STOCK</span>
             <span class="admin-stock-pill is-oos">● ${oosCount} OUT OF STOCK</span>
           </div>
         </div>
+
+        ${isHomeCustomized ? `
+          <div class="admin-home-custom-bar">
+            <span>🏠 Home Page currently displays <strong>${homeList.length} selected perfume${homeList.length===1?'':'s'}</strong> (${homeList.map(h => escapeHtml(h.title)).join(', ')}). All ${fragrances.length} perfumes remain available in Shop.</span>
+            <button type="button" id="admin-reset-home-showcase" class="admin-restore-core-btn">↺ SHOW ALL ${fragrances.length} ON HOME PAGE</button>
+          </div>
+        ` : ''}
 
         ${fragrances.length ? `
           <div class="admin-catalog-grid">
             ${fragrances.map(p => {
               const isCustom = !['the-office', 'ice-desire', 'levoria'].includes(p.id);
               const isOOS = Boolean(p.outOfStock || outOfStockIds.includes(p.id));
+              const isOnHome = homeIds.includes(p.id);
               const pricing = getProductPricing(p);
               return `
                 <div class="admin-catalog-card ${isOOS ? 'is-oos-card' : ''}">
                   <div class="admin-catalog-badges-row">
                     <span class="admin-catalog-badge ${isCustom ? 'is-custom' : ''}">${isCustom ? 'CUSTOM ADDED' : 'CORE SIGNATURE'}</span>
+                    <span class="admin-stock-pill ${isOnHome ? 'is-home' : 'is-shop-only'}">${isOnHome ? '🏠 ON HOME' : '🛍️ SHOP ONLY'}</span>
                     <span class="admin-stock-pill ${isOOS ? 'is-oos' : 'is-instock'}">${isOOS ? '● OUT OF STOCK' : '● IN STOCK'}</span>
                   </div>
                   <img class="admin-catalog-thumb" src="${resolveAssetUrl(p.image)}" alt="${escapeHtml(p.title)}"/>
@@ -1847,17 +2300,23 @@ function renderAdminProductsMarkup(){
                     <strong>${escapeHtml(p.title)}</strong>
                     <div class="catalog-price">
                       ${pricing.isSale
-                        ? `<span class="price-original">PKR ${pricing.originalPrice.toLocaleString('en-PK')}</span> <strong class="price-sale">PKR ${pricing.finalPrice.toLocaleString('en-PK')}</strong>`
+                        ? `<span class="price-original">PKR ${pricing.originalPrice.toLocaleString('en-PK')}</span> <strong class="price-sale">PKR ${pricing.finalPrice.toLocaleString('en-PK')} (-${Math.round(pricing.discountPercent)}%)</strong>`
                         : `PKR ${p.price.toLocaleString('en-PK')}`
                       }
                     </div>
                     <a href="/fragrance/${p.id}" target="_blank" style="font-size:11px;color:#a8803a;text-decoration:underline">View in store ↗</a>
                     <div class="admin-catalog-actions">
+                      <button type="button" class="admin-home-toggle-btn ${isOnHome ? 'is-on' : 'is-off'}" data-toggle-home="${p.id}">
+                        ${isOnHome ? '🏠 HIDE FROM HOME' : '🏠 SHOW ON HOME'}
+                      </button>
+                      <button type="button" class="admin-discount-jump-btn" data-jump-discount="${p.id}">
+                        🏷️ DISCOUNT THIS
+                      </button>
                       <button type="button" class="admin-stock-toggle-btn ${isOOS ? 'is-oos' : 'is-instock'}" data-toggle-stock="${p.id}">
-                        ${isOOS ? '✓ MARK IN STOCK' : '🚫 MARK OUT OF STOCK'}
+                        ${isOOS ? '✓ MARK IN STOCK' : '🚫 OUT OF STOCK'}
                       </button>
                       <button type="button" class="admin-delete-prod-btn" data-delete-product="${p.id}">
-                        🗑️ DELETE PRODUCT
+                        🗑️ DELETE
                       </button>
                     </div>
                   </div>
@@ -1912,6 +2371,18 @@ function renderAdminProductsMarkup(){
               <input type="number" id="new-product-price" step="1" min="1" required placeholder="e.g. 2999"/>
             </div>
             <div class="admin-product-field">
+              <label for="new-product-discount">Launch Discount % (Optional)</label>
+              <input type="number" id="new-product-discount" step="0.01" min="0" max="95" placeholder="e.g. 20 (leave empty for no discount)"/>
+            </div>
+            <div class="admin-product-field">
+              <label for="new-product-home-slot">Home Page Display *</label>
+              <select id="new-product-home-slot">
+                <option value="all" selected>Show on Home Page alongside existing perfumes</option>
+                ${homeList.map(hp => `<option value="replace:${escapeHtml(hp.id)}">Display on Home Page in place of: ${escapeHtml(hp.title)}</option>`).join('')}
+                <option value="shop_only">Show in Shop only (keep Home Page unchanged)</option>
+              </select>
+            </div>
+            <div class="admin-product-field">
               <label for="new-product-stock">Stock Status *</label>
               <select id="new-product-stock" required>
                 <option value="in_stock" selected>In Stock (Available to Order)</option>
@@ -1949,7 +2420,7 @@ function renderAdminProductsMarkup(){
                 <div>
                   <strong>Select Perfume Photo</strong>
                   <p style="font-size:12px;color:#78766e;margin:4px 0 10px">Upload bottle or studio photograph. It is automatically optimized for fast loading.</p>
-                  <input type="file" id="new-product-file" accept="image/png, image/jpeg, image/webp" style="display:none"/>
+                  <input type="file" id="new-product-file" accept="image/*" style="display:none"/>
                   <button type="button" id="new-product-file-btn" class="button outline-btn" style="padding:8px 16px;font-size:10px;cursor:pointer">📷 SELECT PHOTO FILE</button>
                   <span id="new-product-filename" style="font-size:11px;color:#8c897f;display:none;margin-left:8px"></span>
                 </div>
@@ -1977,17 +2448,27 @@ function setupAdminProductsControls(client){
 
   let stagedImage = '/assets/dark-collection.webp';
 
+  form.querySelectorAll('input, select, textarea').forEach(el => {
+    el.addEventListener('input', () => { adminDraftDirty.products = true; });
+    el.addEventListener('change', () => { adminDraftDirty.products = true; });
+  });
+
   fileBtn?.addEventListener('click', () => fileInput?.click());
 
   fileInput?.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
+    fileInput.value = '';
     if(!file) return;
     fileBtn.disabled = true;
     fileBtn.textContent = 'OPTIMIZING...';
     try {
-      const dataUrl = await compressImageFile(file, 900, 1200, 0.85);
+      const dataUrl = await compressImageFile(file, 800, 1040, 0.80, 160000, '#f4f3ef');
       stagedImage = dataUrl;
-      if(thumbPreview) thumbPreview.src = dataUrl;
+      adminDraftDirty.products = true;
+      if(thumbPreview) {
+        delete thumbPreview.dataset.fallbackApplied;
+        thumbPreview.src = dataUrl;
+      }
       if(filenameEl){
         filenameEl.textContent = `Photo: ${file.name}`;
         filenameEl.style.display = 'inline';
@@ -1995,7 +2476,7 @@ function setupAdminProductsControls(client){
       showToast('Product photo optimized and ready.');
     } catch(err) {
       console.error('Failed to compress product image.', err);
-      showToast('Could not optimize this photo. Please try another image.');
+      showToast(err?.message || 'Could not optimize this photo. Please try another image.');
     } finally {
       fileBtn.disabled = false;
       fileBtn.textContent = '📷 SELECT PHOTO FILE';
@@ -2014,6 +2495,8 @@ function setupAdminProductsControls(client){
       const category = document.getElementById('new-product-category').value;
       const price = Number(document.getElementById('new-product-price').value);
       if(!price || price <= 0) throw new Error('Please enter a valid price in PKR.');
+      const launchDiscountPct = Math.max(0, Math.min(95, Number(document.getElementById('new-product-discount')?.value) || 0));
+      const homeSlotChoice = document.getElementById('new-product-home-slot')?.value || 'all';
       const stockChoice = document.getElementById('new-product-stock')?.value || 'in_stock';
       const isInitialOOS = stockChoice === 'out_of_stock';
       const tagline = document.getElementById('new-product-tagline').value.trim();
@@ -2043,6 +2526,7 @@ function setupAdminProductsControls(client){
       const tones = rawTones ? rawTones.split(',').map(t => t.trim().toUpperCase()).filter(Boolean) : ['SIGNATURE', 'DISTINCT'];
       const nextNum = String(fragrances.length + 1).padStart(2, '0');
 
+      // Store image once cleanly (no 4x duplication in gallery/altImage) to keep payload light
       const newProduct = {
         id,
         title,
@@ -2053,8 +2537,8 @@ function setupAdminProductsControls(client){
         description: description || `${title} Eau de Parfum is an unmistakable signature composed for presence, character and distinction.`,
         story: tagline || intro || 'Composed for those who choose their own way.',
         image: stagedImage,
-        altImage: stagedImage,
-        gallery: [stagedImage, stagedImage],
+        altImage: '',
+        gallery: [],
         photoPosition: 'center',
         price,
         showPrice: true,
@@ -2073,10 +2557,48 @@ function setupAdminProductsControls(client){
       let outOfStockIds = loadOutOfStockIds().filter(oId => oId !== id);
       if(isInitialOOS) outOfStockIds.push(id);
 
-      await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts);
+      // Compute Home Page Showcase placement
+      const currentHomeIds = getHomeFragrances().map(h => h.id);
+      const existingCustomHome = loadHomeProductIds();
+      let nextHomeIds = existingCustomHome;
+      if(homeSlotChoice.startsWith('replace:')){
+        const targetId = homeSlotChoice.slice('replace:'.length);
+        const baseList = [...currentHomeIds];
+        const idx = baseList.indexOf(targetId);
+        if(idx >= 0) baseList[idx] = id;
+        else baseList.push(id);
+        nextHomeIds = baseList;
+      } else if(homeSlotChoice === 'shop_only'){
+        nextHomeIds = [...currentHomeIds];
+      } else if(Array.isArray(existingCustomHome)){
+        nextHomeIds = existingCustomHome.includes(id) ? existingCustomHome : [...existingCustomHome, id];
+      }
+
+      // Compute optional launch discount cleanly
+      const syncOverrides = { home_product_ids: nextHomeIds };
+      if(launchDiscountPct > 0){
+        const discountedPrice = Math.max(1, Math.round(price * (1 - launchDiscountPct / 100)));
+        syncOverrides.custom_prices_patch = { [id]: discountedPrice };
+        if(!activeSale?.is_active){
+          syncOverrides.is_active = true;
+          syncOverrides.target_type = 'custom';
+          syncOverrides.target_product_ids = [id];
+          // Remove stale discounted entries from other products so ONLY this new product gets discounted
+          syncOverrides.remove_custom_price_ids = fragrances.map(f => f.id);
+        } else if(activeSale.target_type === 'custom'){
+          const prevIds = Array.isArray(activeSale.target_product_ids) ? activeSale.target_product_ids : [];
+          syncOverrides.target_product_ids = prevIds.includes(id) ? prevIds : [...prevIds, id];
+        } else if(activeSale.target_type === 'category' && activeSale.target_category !== category){
+          const catIds = fragrances.filter(f => f.category === activeSale.target_category).map(f => f.id);
+          syncOverrides.target_type = 'custom';
+          syncOverrides.target_product_ids = [...catIds, id];
+        }
+      }
+
+      await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts, syncOverrides);
 
       try {
-        await client.from('products').upsert({
+        const { error: prodErr } = await client.from('products').upsert({
           id: newProduct.id,
           title: newProduct.title,
           upper: newProduct.upper,
@@ -2086,20 +2608,23 @@ function setupAdminProductsControls(client){
           description: newProduct.description,
           story: newProduct.story,
           image: newProduct.image,
-          alt_image: newProduct.altImage,
-          gallery: newProduct.gallery,
+          alt_image: '',
+          gallery: [newProduct.image],
           price: newProduct.price,
           show_price: true,
           tones: newProduct.tones,
           notes: newProduct.notes,
           number: newProduct.number
         });
+        if(prodErr) console.warn('Database table "products" upsert notice:', prodErr.message);
       } catch(dbErr) {
         console.warn('Database table "products" sync deferred:', dbErr);
       }
 
-      showToast(`✨ "${title}" has been launched and synced across the store!`);
+      adminDraftDirty.products = false;
+      showToast(`✨ "${title}" launched live across the store!`);
       sessionStorage.setItem('wj-noir-admin-tab', 'products');
+      rebuildFragrancesCatalog();
       renderAdminDashboard(client);
     } catch(err) {
       console.error('Failed to create product.', err);
@@ -2107,6 +2632,80 @@ function setupAdminProductsControls(client){
       submitBtn.disabled = false;
       submitBtn.textContent = origText;
     }
+  });
+
+  // Reset Home Page Showcase to show all products
+  document.getElementById('admin-reset-home-showcase')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'SYNCING...';
+    try {
+      await syncCatalogStateToSupabase(client, loadDeletedProductIds(), loadOutOfStockIds(), loadStoredCustomProducts(), {
+        home_product_ids: null
+      });
+      showToast('🏠 Home Page now displays all active perfumes!');
+      sessionStorage.setItem('wj-noir-admin-tab', 'products');
+      renderAdminDashboard(client);
+    } catch(err) {
+      showToast(err.message || 'Could not reset Home showcase.');
+      btn.disabled = false;
+    }
+  });
+
+  // Toggle Home Page Visibility for ANY product
+  document.querySelectorAll('[data-toggle-home]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const pid = btn.dataset.toggleHome;
+      const prod = fragrances.find(p => p.id === pid);
+      const title = prod ? prod.title : 'Product';
+      const currentHomeIds = getHomeFragrances().map(p => p.id);
+      const currentlyOnHome = currentHomeIds.includes(pid);
+
+      let nextHomeIds;
+      if(currentlyOnHome){
+        if(currentHomeIds.length <= 1){
+          showToast('At least 1 perfume must stay visible on the Home Page.');
+          return;
+        }
+        nextHomeIds = currentHomeIds.filter(id => id !== pid);
+      } else {
+        const added = [...currentHomeIds, pid];
+        nextHomeIds = added.length >= fragrances.length ? null : added;
+      }
+
+      btn.disabled = true;
+      btn.textContent = 'SYNCING...';
+      try {
+        await syncCatalogStateToSupabase(client, loadDeletedProductIds(), loadOutOfStockIds(), loadStoredCustomProducts(), {
+          home_product_ids: nextHomeIds
+        });
+        showToast(currentlyOnHome
+          ? `🛍️ "${title}" moved to Shop only (hidden from Home Page).`
+          : `🏠 "${title}" is now featured on the Home Page!`);
+        sessionStorage.setItem('wj-noir-admin-tab', 'products');
+        renderAdminDashboard(client);
+      } catch(err) {
+        console.error('Failed to update Home showcase.', err);
+        showToast(err.message || 'Unable to update Home showcase.');
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // Jump directly from product card to Sales tab with that 1 product focused
+  document.querySelectorAll('[data-jump-discount]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const pid = btn.dataset.jumpDiscount;
+      sessionStorage.setItem('wj-noir-admin-tab', 'sales');
+      document.querySelectorAll('[data-admin-tab]').forEach(b => b.classList.toggle('is-active', b.dataset.adminTab === 'sales'));
+      document.querySelectorAll('.admin-tab-pane').forEach(pane => pane.classList.toggle('is-active', pane.id === 'admin-tab-sales'));
+      const onlyBtn = document.querySelector(`[data-only-product-sale="${pid}"]`);
+      const cardEl = document.querySelector(`[data-price-card="${pid}"]`);
+      if(onlyBtn){
+        onlyBtn.click();
+      }
+      cardEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
   });
 
   // Toggle Stock Status (In Stock <-> Out of Stock) for ANY product
@@ -2169,8 +2768,13 @@ function setupAdminProductsControls(client){
         }
         const outOfStockIds = loadOutOfStockIds().filter(id => id !== pid);
         const customProducts = loadStoredCustomProducts().filter(p => p.id !== pid);
+        const existingHome = loadHomeProductIds();
+        const nextHomeIds = Array.isArray(existingHome) ? existingHome.filter(id => id !== pid) : existingHome;
 
-        await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts);
+        await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts, {
+          home_product_ids: nextHomeIds && nextHomeIds.length ? nextHomeIds : null,
+          remove_custom_price_ids: [pid]
+        });
 
         if(!isCore){
           try {
@@ -2185,7 +2789,7 @@ function setupAdminProductsControls(client){
         console.error('Failed to delete product.', err);
         showToast(err.message || 'Unable to delete product.');
         btn.disabled = false;
-        btn.textContent = '🗑️ DELETE PRODUCT';
+        btn.textContent = '🗑️ DELETE';
       }
     });
   });
@@ -2204,8 +2808,14 @@ function setupAdminProductsControls(client){
         const deletedIds = loadDeletedProductIds().filter(id => id !== pid);
         const outOfStockIds = loadOutOfStockIds();
         const customProducts = loadStoredCustomProducts();
+        const existingHome = loadHomeProductIds();
+        const nextHomeIds = Array.isArray(existingHome) && !existingHome.includes(pid)
+          ? [...existingHome, pid]
+          : existingHome;
 
-        await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts);
+        await syncCatalogStateToSupabase(client, deletedIds, outOfStockIds, customProducts, {
+          home_product_ids: nextHomeIds
+        });
 
         showToast(`↺ "${title}" has been restored to the store catalog!`);
         sessionStorage.setItem('wj-noir-admin-tab', 'products');
@@ -2303,6 +2913,8 @@ function renderAdminDashboard(client){
   document.getElementById('admin-logout')?.addEventListener('click',async()=>{
     const {error}=await client.auth.signOut();
     if(error){console.error('Admin sign-out failed.',error);showToast('Unable to sign out. Please try again.');return;}
+    pendingBannerDraft=null;
+    adminDraftDirty={ sales:false, products:false };
     adminOrders=[];route();
   });
   document.getElementById('admin-delete-all')?.addEventListener('click',async()=>{
@@ -2527,7 +3139,7 @@ document.addEventListener('error', (event) => {
   }
 }, true);
 window.addEventListener('storage',e=>{
-  if(['wj-noir-deleted-products','wj-noir-out-of-stock-products','wj-noir-custom-products','wj-noir-sale-settings-cache'].includes(e.key)){
+  if(['wj-noir-deleted-products','wj-noir-out-of-stock-products','wj-noir-custom-products','wj-noir-home-products','wj-noir-sale-settings-cache'].includes(e.key)){
     try{
       const cachedSale=localStorage.getItem('wj-noir-sale-settings-cache');
       if(cachedSale)activeSale=JSON.parse(cachedSale);
