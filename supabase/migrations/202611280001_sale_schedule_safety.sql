@@ -70,21 +70,44 @@ begin
     end if;
   end if;
 
-  with catalog(product_id, product_name, product_image, category, original_price) as (
+  with custom_from_sale as (
+    select
+      elem->>'id' as product_id,
+      coalesce(elem->>'title', upper(elem->>'id')) as product_name,
+      coalesce(elem->>'image', 'assets/dark-collection.webp') as product_image,
+      coalesce(elem->>'category', 'FOR HIM') as category,
+      coalesce((elem->>'price')::numeric, 2499::numeric) as original_price
+    from jsonb_array_elements(
+      case
+        when jsonb_typeof(v_sale.custom_prices->'__custom_products') = 'array'
+        then v_sale.custom_prices->'__custom_products'
+        else '[]'::jsonb
+      end
+    ) as elem
+    where elem->>'id' is not null and trim(elem->>'id') <> ''
+  ),
+  catalog(product_id, product_name, product_image, category, original_price) as (
     select id, title, image, category, price
     from public.products
     union all
+    select product_id, product_name, product_image, category, original_price
+    from custom_from_sale
+    union all
     select 'the-office', 'The Office', 'assets/wj-noir-the-office.png', 'FOR HIM', 2999::numeric
     where not exists (select 1 from public.products where id = 'the-office')
+      and not exists (select 1 from custom_from_sale where product_id = 'the-office')
     union all
     select 'ice-desire', 'Ice Desire', 'assets/wj-noir-ice-desire.png', 'FOR HIM', 2499::numeric
     where not exists (select 1 from public.products where id = 'ice-desire')
+      and not exists (select 1 from custom_from_sale where product_id = 'ice-desire')
     union all
     select 'levoria', 'Lévoria', 'assets/wj-noir-levoria.png', 'FOR HER', 2499::numeric
     where not exists (select 1 from public.products where id = 'levoria')
+      and not exists (select 1 from custom_from_sale where product_id = 'levoria')
     union all
     select 'storm', 'STORM', 'assets/dark-collection.webp', 'FOR HIM', 2499::numeric
     where not exists (select 1 from public.products where id = 'storm')
+      and not exists (select 1 from custom_from_sale where product_id = 'storm')
   ),
   priced_catalog as (
     select
@@ -129,21 +152,44 @@ begin
   )
   returning * into v_order;
 
-  with catalog(product_id, product_name, product_image, category, original_price) as (
+  with custom_from_sale as (
+    select
+      elem->>'id' as product_id,
+      coalesce(elem->>'title', upper(elem->>'id')) as product_name,
+      coalesce(elem->>'image', 'assets/dark-collection.webp') as product_image,
+      coalesce(elem->>'category', 'FOR HIM') as category,
+      coalesce((elem->>'price')::numeric, 2499::numeric) as original_price
+    from jsonb_array_elements(
+      case
+        when jsonb_typeof(v_sale.custom_prices->'__custom_products') = 'array'
+        then v_sale.custom_prices->'__custom_products'
+        else '[]'::jsonb
+      end
+    ) as elem
+    where elem->>'id' is not null and trim(elem->>'id') <> ''
+  ),
+  catalog(product_id, product_name, product_image, category, original_price) as (
     select id, title, image, category, price
     from public.products
     union all
+    select product_id, product_name, product_image, category, original_price
+    from custom_from_sale
+    union all
     select 'the-office', 'The Office', 'assets/wj-noir-the-office.png', 'FOR HIM', 2999::numeric
     where not exists (select 1 from public.products where id = 'the-office')
+      and not exists (select 1 from custom_from_sale where product_id = 'the-office')
     union all
     select 'ice-desire', 'Ice Desire', 'assets/wj-noir-ice-desire.png', 'FOR HIM', 2499::numeric
     where not exists (select 1 from public.products where id = 'ice-desire')
+      and not exists (select 1 from custom_from_sale where product_id = 'ice-desire')
     union all
     select 'levoria', 'Lévoria', 'assets/wj-noir-levoria.png', 'FOR HER', 2499::numeric
     where not exists (select 1 from public.products where id = 'levoria')
+      and not exists (select 1 from custom_from_sale where product_id = 'levoria')
     union all
     select 'storm', 'STORM', 'assets/dark-collection.webp', 'FOR HIM', 2499::numeric
     where not exists (select 1 from public.products where id = 'storm')
+      and not exists (select 1 from custom_from_sale where product_id = 'storm')
   ),
   priced_catalog as (
     select

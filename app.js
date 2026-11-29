@@ -1540,32 +1540,10 @@ function setupCheckout(){
       const values=Object.fromEntries(new FormData(form).entries());
       let orderData = null;
 
-      // 1. First attempt direct Supabase RPC create_order
+      // 1. Primary submission via serverless /api/create-order
+      // This validates all products (standard catalog, database products, and custom sale campaign items like STORM)
+      // and securely persists orders and order_items directly using verified server-side promotion pricing.
       try{
-        const client=await getSupabase();
-        const {data,error}=await client.rpc('create_order',{
-          p_customer_name:String(values.customer_name).trim(),
-          p_email:String(values.email).trim(),
-          p_phone:phone,
-          p_address:String(values.address).trim(),
-          p_city:String(values.city).trim(),
-          p_state:String(values.state).trim(),
-          p_postal_code:String(values.postal_code).trim(),
-          p_country:String(values.country).trim(),
-          p_notes:String(values.notes||'').trim(),
-          p_payment_method:'Cash on Delivery',
-          p_items:items.map(item=>({product_id:item.id,quantity:item.quantity}))
-        });
-        if(!error && data?.order_number && Number.isFinite(Number(data.total_amount))){
-          orderData = data;
-        }
-      }catch(rpcErr){
-        console.warn('RPC create_order attempt notice:', rpcErr?.message || rpcErr);
-      }
-
-      // 2. Fallback to resilient serverless /api/create-order endpoint
-      // This guarantees checkout succeeds even if the database RPC has a legacy catalog schema
-      if(!orderData){
         const apiResponse = await fetch('/api/create-order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1583,10 +1561,41 @@ function setupCheckout(){
           })
         });
         const apiResult = await apiResponse.json().catch(() => ({}));
-        if(!apiResponse.ok || !apiResult?.order_number || !Number.isFinite(Number(apiResult.total_amount))){
-          throw new Error(apiResult.error || 'We could not place your order. Please try again.');
+        if(apiResponse.ok && apiResult?.order_number && Number.isFinite(Number(apiResult.total_amount))){
+          orderData = apiResult;
+        } else if(!apiResponse.ok && apiResponse.status === 400 && apiResult?.error){
+          throw new Error(apiResult.error);
+        } else if(!apiResponse.ok){
+          console.warn('Primary create-order API notice:', apiResult?.error || apiResponse.statusText);
         }
-        orderData = apiResult;
+      }catch(apiErr){
+        // If it's a validation error thrown above, bubble it up immediately to the user
+        if(apiErr?.message && !apiErr.message.includes('fetch') && apiErr.message !== 'Failed to fetch'){
+          throw apiErr;
+        }
+        console.warn('API create-order unreachable, attempting database RPC fallback:', apiErr?.message || apiErr);
+      }
+
+      // 2. Secondary fallback via direct Supabase RPC create_order (if API endpoint is unreachable)
+      if(!orderData){
+        const client=await getSupabase();
+        const {data,error}=await client.rpc('create_order',{
+          p_customer_name:String(values.customer_name).trim(),
+          p_email:String(values.email).trim(),
+          p_phone:phone,
+          p_address:String(values.address).trim(),
+          p_city:String(values.city).trim(),
+          p_state:String(values.state).trim(),
+          p_postal_code:String(values.postal_code).trim(),
+          p_country:String(values.country).trim(),
+          p_notes:String(values.notes||'').trim(),
+          p_payment_method:'Cash on Delivery',
+          p_items:items.map(item=>({product_id:item.id,quantity:item.quantity}))
+        });
+        if(error || !data?.order_number || !Number.isFinite(Number(data.total_amount))){
+          throw new Error(error?.message || 'We could not place your order. Please try again.');
+        }
+        orderData = data;
       }
 
       const data = orderData;
